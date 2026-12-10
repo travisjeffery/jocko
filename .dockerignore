@@ -1,0 +1,5 @@
+.git
+target
+**/__pycache__
+data
+tmp
