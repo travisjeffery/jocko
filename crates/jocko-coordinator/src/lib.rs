@@ -1,0 +1,231 @@
+//! Consumer Group (Classic & KIP-848) and Transaction Coordinators for Jocko.
+
+pub mod group;
+pub mod kip848;
+pub mod transaction;
+
+pub use group::{
+    GroupCoordinator, GroupDescription, GroupMemberSnapshot, GroupState, GroupSummary,
+    JoinGroupMemberView, JoinGroupOutcome, JoinGroupRequestData, SyncGroupOutcome,
+};
+pub use kip848::{
+    Kip848Coordinator, Kip848GroupDesc, Kip848HeartbeatInput, Kip848HeartbeatOutput,
+    Kip848MemberDesc,
+};
+pub use transaction::{
+    EndTxnPlan, InitTxnResult, StagedTxnOffset, TransactionCoordinator, TransactionDescription,
+    TransactionMetadata, TransactionSummary, TxnState,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use kafka_protocol::error::ResponseError;
+    use std::collections::HashMap;
+    use tokio::time::Duration;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn classic_group_join_sync_heartbeat_and_rebalance() {
+        let coord = GroupCoordinator::new(Duration::from_millis(20));
+
+        // KIP-394 first join with empty member_id returns MEMBER_ID_REQUIRED.
+        let r0 = coord
+            .join_group(JoinGroupRequestData {
+                group_id: "g1".into(),
+                member_id: String::new(),
+                group_instance_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                protocol_type: "consumer".into(),
+                protocols: vec![("range".into(), Bytes::from_static(b"sub1"))],
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 10_000,
+                require_known_member_id: true,
+            })
+            .await;
+        assert_eq!(r0.error, Some(ResponseError::MemberIdRequired));
+        assert!(!r0.member_id.is_empty());
+
+        // Re-join with assigned member_id succeeds and elects member as leader.
+        let r1 = coord
+            .join_group(JoinGroupRequestData {
+                group_id: "g1".into(),
+                member_id: r0.member_id.clone(),
+                group_instance_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                protocol_type: "consumer".into(),
+                protocols: vec![("range".into(), Bytes::from_static(b"sub1"))],
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 10_000,
+                require_known_member_id: true,
+            })
+            .await;
+        assert_eq!(r1.error, None);
+        assert_eq!(r1.generation_id, 1);
+        assert_eq!(r1.leader, r0.member_id);
+        assert_eq!(r1.members.len(), 1);
+
+        // SyncGroup distributes leader's assignment and transitions to Stable.
+        let s1 = coord
+            .sync_group(
+                "g1",
+                1,
+                &r0.member_id,
+                None,
+                vec![(r0.member_id.clone(), Bytes::from_static(b"assign1"))],
+            )
+            .await;
+        assert_eq!(s1.error, None);
+        assert_eq!(s1.assignment, Bytes::from_static(b"assign1"));
+
+        assert_eq!(coord.heartbeat("g1", 1, &r0.member_id, None), None);
+
+        let desc = coord.describe_group("g1").unwrap();
+        assert_eq!(desc.state, GroupState::Stable);
+
+        // Leave transitions group back to Empty and allows DeleteGroup.
+        let (err, _) = coord.leave_group("g1", &[(r0.member_id.clone(), None)]);
+        assert_eq!(err, None);
+        assert_eq!(coord.delete_group("g1"), None);
+    }
+
+    #[test]
+    fn kip848_server_side_uniform_assignment_and_cooperative_rebalance() {
+        let coord = Kip848Coordinator::default();
+        let tid = Uuid::new_v4();
+        let mut topics = HashMap::new();
+        topics.insert("events".to_string(), (tid, 4));
+
+        // Member 1 joins and gets all 4 partitions.
+        let m1 = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg848".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m1.error, None);
+        assert_eq!(m1.assignment.as_ref().unwrap()[&tid].len(), 4);
+
+        // Member 2 joins -> target rebalances 2 + 2; m1 must revoke before m2 receives them.
+        let m2 = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg848".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: None,
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m2.error, None);
+
+        // m1 heartbeats and revokes 2 partitions.
+        let m1_hb = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg848".into(),
+                member_id: m1.member_id.clone(),
+                member_epoch: m1.member_epoch,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                server_assignor: None,
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m1_hb.assignment.as_ref().unwrap()[&tid].len(), 2);
+
+        // m2 heartbeats and receives the 2 freed partitions.
+        let m2_hb = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg848".into(),
+                member_id: m2.member_id.clone(),
+                member_epoch: m2.member_epoch,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                server_assignor: None,
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m2_hb.assignment.as_ref().unwrap()[&tid].len(), 2);
+
+        let desc = coord.describe_group("cg848").unwrap();
+        assert_eq!(desc.state, "Stable");
+        assert_eq!(desc.members.len(), 2);
+    }
+
+    #[test]
+    fn transaction_lifecycle_and_fencing() {
+        let tx = TransactionCoordinator::new();
+        let init1 = tx
+            .init_transactional_producer("txn-1", 60_000, -1, -1, || 100)
+            .unwrap();
+        assert_eq!(init1.producer_id, 100);
+        assert_eq!(init1.producer_epoch, 0);
+
+        tx.add_partitions_to_txn("txn-1", 100, 0, &[("orders".into(), 0)], false)
+            .unwrap();
+        tx.add_offsets_to_txn("txn-1", 100, 0, "g1").unwrap();
+        tx.stage_txn_offsets(
+            "txn-1",
+            "g1",
+            100,
+            0,
+            vec![(
+                ("orders".into(), 0),
+                StagedTxnOffset {
+                    offset: 10,
+                    leader_epoch: 0,
+                    metadata: None,
+                },
+            )],
+        )
+        .unwrap();
+        assert!(tx.has_unstable_offsets("g1"));
+
+        let plan = tx.begin_end_txn("txn-1", 100, 0, true).unwrap().unwrap();
+        assert!(plan.committed);
+        assert_eq!(plan.partitions, vec![("orders".into(), 0)]);
+        assert_eq!(plan.staged_offsets["g1"][&("orders".into(), 0)].offset, 10);
+        tx.complete_end_txn("txn-1", true);
+        assert!(!tx.has_unstable_offsets("g1"));
+
+        // Re-initializing bumps epoch and fences old epoch.
+        let init2 = tx
+            .init_transactional_producer("txn-1", 60_000, -1, -1, || 101)
+            .unwrap();
+        assert_eq!(init2.producer_id, 100);
+        assert_eq!(init2.producer_epoch, 1);
+        assert_eq!(
+            tx.add_partitions_to_txn("txn-1", 100, 0, &[("orders".into(), 0)], false),
+            Err(ResponseError::ProducerFenced)
+        );
+    }
+}

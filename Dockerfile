@@ -1,13 +1,23 @@
-FROM golang:1.9-alpine as build-base
-RUN apk update && apk upgrade && \
-    apk add --no-cache bash git openssh make && \
-    go get -u github.com/golang/dep/cmd/dep
-ADD . /go/src/github.com/travisjeffery/jocko
-WORKDIR /go/src/github.com/travisjeffery/jocko
-RUN GOOS=linux GOARCH=amd64 make build
+FROM rust:1-slim-bookworm AS builder
 
-FROM alpine:latest
-COPY --from=build-base /go/src/github.com/travisjeffery/jocko/cmd/jocko/jocko /usr/local/bin/jocko
-EXPOSE 9092 9093 9094 9095
-VOLUME "/tmp/jocko"
-CMD ["jocko", "broker"]
+WORKDIR /src
+
+# Build manifests first to cache dependency compilation where possible
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release -p jocko
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/target/release/jocko /usr/local/bin/jocko
+
+EXPOSE 9092 9093 9095
+VOLUME ["/var/lib/jocko"]
+
+ENTRYPOINT ["jocko"]
+CMD ["broker", "--data-dir", "/var/lib/jocko", "--bootstrap"]

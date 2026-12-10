@@ -1,0 +1,86 @@
+# Jocko broker configuration example.
+# Pass with: jocko broker --config config.example.toml
+
+# Unique positive broker ID in the cluster.
+broker_id = 1
+
+# Kafka wire-protocol TCP/TLS listener address.
+broker_addr = "0.0.0.0:9092"
+
+# Address advertised to Kafka clients (defaults to resolved broker_addr).
+advertised_addr = "127.0.0.1:9092"
+
+# Embedded Raft controller RPC bind & advertised addresses (no ZooKeeper required).
+raft_addr = "127.0.0.1:9093"
+# advertised_raft_addr = "jocko-1:9093"
+
+# HTTP Prometheus /metrics, /healthz, and /readyz listener (omit or empty to disable).
+metrics_addr = "0.0.0.0:9095"
+
+# Persistent storage root for partition segments, indexes, and Raft WAL/state.
+data_dir = "/tmp/jocko"
+
+# Optional rack label for rack-aware partition replica placement.
+# rack = "us-east-1a"
+
+# Optional explicit cluster ID (auto-generated UUID on bootstrap if omitted).
+# cluster_id = "my-jocko-cluster"
+
+# Bootstrap a new single-node or initial Raft quorum on first start.
+# For nodes joining an existing cluster, set bootstrap = false and configure join_addrs.
+bootstrap = true
+join_addrs = []
+
+# Listener security protocol: "PLAINTEXT", "SSL", "SASL_PLAINTEXT", or "SASL_SSL".
+security_protocol = "PLAINTEXT"
+
+# Enabled SASL mechanisms when security_protocol uses SASL.
+sasl_mechanisms = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"]
+
+# Static bootstrap SASL credentials (dynamic SCRAM users can also be managed via
+# Kafka's AlterUserScramCredentials API and are replicated via Raft).
+[sasl_users]
+# admin = "change-me"
+
+# TLS / mTLS server configuration (required when security_protocol is SSL or SASL_SSL).
+# [tls]
+# cert_path = "/etc/jocko/server.crt"
+# key_path = "/etc/jocko/server.key"
+# client_ca_path = "/etc/jocko/ca.crt"
+# require_client_auth = false
+
+# Kafka StandardAuthorizer-compatible ACL enforcement.
+[authorizer]
+enabled = false
+super_users = ["User:admin"]
+allow_everyone_if_no_acl_found = false
+
+# Topic & replication defaults.
+auto_create_topics_enable = true
+default_num_partitions = 1
+default_replication_factor = 1
+
+# Coordination, replication, and background maintenance intervals (milliseconds).
+group_initial_rebalance_delay_ms = 100
+replica_lag_time_max_ms = 10000
+broker_heartbeat_interval_ms = 1000
+broker_session_timeout_ms = 10000
+log_retention_check_interval_ms = 30000
+
+# Default per-topic commit log settings (overridable per topic via Kafka configs).
+[default_log_config]
+cleanup_policy = "delete"                # "delete", "compact", or "compact_delete"
+compression_type = "producer"            # "producer", "uncompressed", "gzip", "snappy", "lz4", "zstd"
+message_timestamp_type = "CreateTime"    # "CreateTime" or "LogAppendTime"
+segment_bytes = 1073741824               # 1 GiB
+segment_ms = 604800000                   # 7 days
+index_interval_bytes = 4096
+retention_bytes = -1                     # -1 = unlimited
+retention_ms = 604800000                 # 7 days (-1 = unlimited)
+# Smart disk-percentage retention: prune oldest closed segments when disk usage exceeds N% (1..=99).
+# retention_disk_percent = 80.0
+max_message_bytes = 1048588
+delete_retention_ms = 86400000           # 24 hours for compacted tombstones
+min_compaction_lag_ms = 0
+min_insync_replicas = 1
+unclean_leader_election_enable = false

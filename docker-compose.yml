@@ -1,20 +1,86 @@
-version: '3'
-
 services:
-  jocko_a:
+  jocko-1:
     build:
       context: .
     image: travisjeffery/jocko:latest
-    command: jocko broker --id 0 --raft-addr=jocko_a:9093 --bootstrap --bootstrap-expect=3
+    command:
+      - broker
+      - --id=1
+      - --data-dir=/var/lib/jocko
+      - --broker-addr=0.0.0.0:9092
+      - --advertised-addr=jocko-1:9092
+      - --raft-addr=0.0.0.0:9093
+      - --advertised-raft-addr=jocko-1:9093
+      - --metrics-addr=0.0.0.0:9095
+      - --bootstrap
+    ports:
+      - "9092:9092"
+      - "9095:9095"
+    volumes:
+      - jocko-1-data:/var/lib/jocko
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9095/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  jocko_b:
+  jocko-2:
     build:
       context: .
     image: travisjeffery/jocko:latest
-    command: jocko broker --join=jocko_a:9094 --id 1 --raft-addr=jocko_b:9093 --bootstrap-expect=3
+    depends_on:
+      jocko-1:
+        condition: service_healthy
+    command:
+      - broker
+      - --id=2
+      - --data-dir=/var/lib/jocko
+      - --broker-addr=0.0.0.0:9092
+      - --advertised-addr=jocko-2:9092
+      - --raft-addr=0.0.0.0:9093
+      - --advertised-raft-addr=jocko-2:9093
+      - --metrics-addr=0.0.0.0:9095
+      - --join=jocko-1:9093
+    ports:
+      - "9192:9092"
+      - "9096:9095"
+    volumes:
+      - jocko-2-data:/var/lib/jocko
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9095/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  jocko_c:
+  jocko-3:
     build:
       context: .
     image: travisjeffery/jocko:latest
-    command: jocko broker --join=jocko_a:9094 --id 2 --raft-addr=jocko_c:9093 --bootstrap-expect=3
+    depends_on:
+      jocko-1:
+        condition: service_healthy
+    command:
+      - broker
+      - --id=3
+      - --data-dir=/var/lib/jocko
+      - --broker-addr=0.0.0.0:9092
+      - --advertised-addr=jocko-3:9092
+      - --raft-addr=0.0.0.0:9093
+      - --advertised-raft-addr=jocko-3:9093
+      - --metrics-addr=0.0.0.0:9095
+      - --join=jocko-1:9093
+    ports:
+      - "9292:9092"
+      - "9097:9095"
+    volumes:
+      - jocko-3-data:/var/lib/jocko
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9095/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  jocko-1-data:
+  jocko-2-data:
+  jocko-3-data:

@@ -1,0 +1,777 @@
+use crate::batch::{
+    BatchMeta, build_control_batch, decode_control_marker_type, parse_batch_v2_header,
+    patch_batch_v2, split_and_normalize_batches,
+};
+use crate::cleaner::{CleanupStats, run_delete_retention, run_log_compaction};
+use crate::config::LogConfig;
+use crate::error::{Result, StorageError};
+use crate::producer_state::{AbortedTransaction, ActiveProducerInfo, ProducerStateStore};
+use crate::segment::{LOG_SUFFIX, Segment};
+use bytes::{Bytes, BytesMut};
+use parking_lot::RwLock;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
+
+/// Kafka Fetch isolation level (`0 = read_uncommitted`, `1 = read_committed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    #[default]
+    ReadUncommitted = 0,
+    ReadCommitted = 1,
+}
+
+impl IsolationLevel {
+    pub fn from_i8(v: i8) -> Self {
+        match v {
+            1 => Self::ReadCommitted,
+            _ => Self::ReadUncommitted,
+        }
+    }
+}
+
+/// Result of appending one or more RecordBatches to a partition log.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendResult {
+    pub base_offset: i64,
+    pub last_offset: i64,
+    pub log_append_time: i64,
+    pub log_start_offset: i64,
+    pub record_count: i32,
+    pub duplicate: bool,
+}
+
+/// Result of reading records from a partition log.
+#[derive(Debug, Clone)]
+pub struct ReadResult {
+    pub records: Bytes,
+    pub high_watermark: i64,
+    pub last_stable_offset: i64,
+    pub log_start_offset: i64,
+    pub aborted_transactions: Vec<AbortedTransaction>,
+}
+
+/// Special Kafka `ListOffsets` timestamp constants.
+pub const EARLIEST_TIMESTAMP: i64 = -2;
+pub const LATEST_TIMESTAMP: i64 = -1;
+pub const MAX_TIMESTAMP: i64 = -3;
+pub const EARLIEST_LOCAL_TIMESTAMP: i64 = -4;
+
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct PartitionLogInner {
+    dir: PathBuf,
+    config: LogConfig,
+    segments: Vec<Segment>,
+    log_start_offset: i64,
+    high_watermark: i64,
+    producer_state: ProducerStateStore,
+    unflushed_messages: u64,
+    last_flush_ms: i64,
+}
+
+/// Thread-safe, durable Kafka-compatible partition commit log.
+///
+/// Supports:
+/// - RecordBatch v2 (plus legacy MessageSet v0/v1 upconversion)
+/// - All Kafka compression codecs (`none`, `gzip`, `snappy`, `lz4`, `zstd`)
+/// - Sparse `.index` and `.timeindex` binary lookups
+/// - Idempotent producer 5-batch sliding window deduplication & epoch fencing
+/// - Transactional COMMIT/ABORT control batches, LSO tracking, and `read_committed` isolation
+/// - Leader epoch checkpointing (`OffsetForLeaderEpoch`) and follower truncation
+/// - Delete retention (`retention.ms`, `retention.bytes`, `retention.disk.percent`) and log compaction
+/// - Async notification (`Notify`) for zero-polling Fetch purgatory and replication waiters
+#[derive(Debug, Clone)]
+pub struct PartitionLog {
+    inner: Arc<RwLock<PartitionLogInner>>,
+    append_notify: Arc<Notify>,
+}
+
+impl PartitionLog {
+    /// Open or create a partition commit log directory.
+    pub fn open(dir: impl Into<PathBuf>, config: LogConfig) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+
+        let mut base_offsets = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(stem) = name_str.strip_suffix(LOG_SUFFIX)
+                && let Ok(base_offset) = stem.parse::<i64>()
+            {
+                base_offsets.push(base_offset);
+            }
+        }
+        base_offsets.sort_unstable();
+
+        let now = now_epoch_ms();
+        let mut segments = Vec::new();
+        if base_offsets.is_empty() {
+            segments.push(Segment::open(&dir, 0, config.index_interval_bytes, now)?);
+        } else {
+            for base in base_offsets {
+                segments.push(Segment::open(&dir, base, config.index_interval_bytes, now)?);
+            }
+        }
+
+        let log_start_offset = segments.first().map(|s| s.base_offset).unwrap_or(0);
+        let leo = segments.last().map(|s| s.next_offset).unwrap_or(0);
+        let mut producer_state = ProducerStateStore::load(&dir)?;
+        if producer_state.leader_epochs.is_empty() && leo > 0 {
+            producer_state.assign_leader_epoch(0, log_start_offset);
+        }
+
+        Ok(Self {
+            inner: Arc::new(RwLock::new(PartitionLogInner {
+                dir,
+                config,
+                segments,
+                log_start_offset,
+                high_watermark: leo,
+                producer_state,
+                unflushed_messages: 0,
+                last_flush_ms: now,
+            })),
+            append_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    /// Return a shared notifier triggered whenever new records or high-watermark updates arrive.
+    pub fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.append_notify)
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.inner.read().dir.clone()
+    }
+
+    pub fn config(&self) -> LogConfig {
+        self.inner.read().config.clone()
+    }
+
+    pub fn update_config(&self, config: LogConfig) {
+        self.inner.write().config = config;
+    }
+
+    pub fn log_start_offset(&self) -> i64 {
+        self.inner.read().log_start_offset
+    }
+
+    pub fn log_end_offset(&self) -> i64 {
+        let g = self.inner.read();
+        g.segments
+            .last()
+            .map(|s| s.next_offset)
+            .unwrap_or(g.log_start_offset)
+    }
+
+    pub fn high_watermark(&self) -> i64 {
+        self.inner.read().high_watermark
+    }
+
+    pub fn last_stable_offset(&self) -> i64 {
+        let g = self.inner.read();
+        match g.producer_state.first_unstable_offset() {
+            Some(first_unstable) => g.high_watermark.min(first_unstable),
+            None => g.high_watermark,
+        }
+    }
+
+    /// Advance the partition high watermark (capped at LEO) and wake waiting fetchers.
+    pub fn set_high_watermark(&self, hw: i64) {
+        let mut g = self.inner.write();
+        let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        let clamped = hw.clamp(g.log_start_offset, leo);
+        if clamped != g.high_watermark {
+            g.high_watermark = clamped;
+            drop(g);
+            self.append_notify.notify_waiters();
+        }
+    }
+
+    /// Append client-produced RecordBatch(es) as the partition leader.
+    ///
+    /// If `advance_hw` is true (e.g., RF=1 / single-broker ISR), high watermark immediately
+    /// advances to the new LEO. For RF>1 replicated partitions, pass `advance_hw = false` and
+    /// let the leader ISR tracker advance HW once followers fetch.
+    pub fn append_client_batches(
+        &self,
+        raw_records: &[u8],
+        leader_epoch: i32,
+        advance_hw: bool,
+    ) -> Result<AppendResult> {
+        let now = now_epoch_ms();
+        let mut g = self.inner.write();
+
+        if raw_records.len() > g.config.max_message_bytes {
+            return Err(StorageError::MessageTooLarge {
+                size: raw_records.len(),
+                max: g.config.max_message_bytes,
+            });
+        }
+
+        let mut frames = split_and_normalize_batches(raw_records, g.config.compression_type)?;
+        if frames.is_empty() {
+            let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            return Ok(AppendResult {
+                base_offset: leo,
+                last_offset: leo - 1,
+                log_append_time: -1,
+                log_start_offset: g.log_start_offset,
+                record_count: 0,
+                duplicate: false,
+            });
+        }
+
+        // Validate idempotent sequence/epoch across all batches before mutating the log.
+        for frame in &frames {
+            let meta = parse_batch_v2_header(frame, false)?;
+            match g.producer_state.validate_append(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+            ) {
+                Ok(()) => {}
+                Err(StorageError::DuplicateSequenceNumber {
+                    base_offset,
+                    last_offset,
+                    timestamp,
+                }) => {
+                    return Ok(AppendResult {
+                        base_offset,
+                        last_offset,
+                        log_append_time: timestamp,
+                        log_start_offset: g.log_start_offset,
+                        record_count: (last_offset - base_offset + 1) as i32,
+                        duplicate: true,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.producer_state
+            .assign_leader_epoch(leader_epoch, first_base_offset);
+
+        let mut last_offset = first_base_offset;
+        let mut log_append_time = -1i64;
+        let mut total_records = 0i32;
+
+        let ts_type = g.config.message_timestamp_type;
+        for frame in &mut frames {
+            Self::maybe_roll_segment(&mut g, frame.len() as u64, now)?;
+            let base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            let (meta, append_ts) = patch_batch_v2(frame, base_offset, leader_epoch, ts_type, now)?;
+            if append_ts >= 0 {
+                log_append_time = append_ts;
+            }
+            Self::append_frame_locked(&mut g, frame, &meta, now)?;
+            g.producer_state.record_data_batch(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+                meta.base_offset,
+                meta.last_offset(),
+                meta.max_timestamp,
+                meta.is_transactional(),
+            );
+            last_offset = meta.last_offset();
+            total_records += meta.records_count.max(meta.last_offset_delta + 1);
+        }
+
+        let new_leo = last_offset + 1;
+        if advance_hw {
+            g.high_watermark = new_leo;
+        }
+        g.producer_state.persist(&g.dir)?;
+        let log_start_offset = g.log_start_offset;
+        drop(g);
+        self.append_notify.notify_waiters();
+
+        Ok(AppendResult {
+            base_offset: first_base_offset,
+            last_offset,
+            log_append_time,
+            log_start_offset,
+            record_count: total_records,
+            duplicate: false,
+        })
+    }
+
+    /// Append a Kafka Transaction COMMIT or ABORT control batch to this partition log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_control_batch(
+        &self,
+        leader_epoch: i32,
+        producer_id: i64,
+        producer_epoch: i16,
+        is_commit: bool,
+        coordinator_epoch: i32,
+        advance_hw: bool,
+    ) -> Result<i64> {
+        let now = now_epoch_ms();
+        let mut g = self.inner.write();
+        let base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.producer_state
+            .assign_leader_epoch(leader_epoch, base_offset);
+
+        let frame = build_control_batch(
+            base_offset,
+            leader_epoch,
+            producer_id,
+            producer_epoch,
+            is_commit,
+            coordinator_epoch,
+            now,
+        )?;
+        let meta = parse_batch_v2_header(&frame, false)?;
+        Self::maybe_roll_segment(&mut g, frame.len() as u64, now)?;
+        Self::append_frame_locked(&mut g, &frame, &meta, now)?;
+
+        g.producer_state.record_control_batch(
+            producer_id,
+            producer_epoch,
+            coordinator_epoch,
+            base_offset,
+            is_commit,
+            now,
+        );
+        if advance_hw {
+            g.high_watermark = meta.next_offset();
+        }
+        g.producer_state.persist(&g.dir)?;
+        drop(g);
+        self.append_notify.notify_waiters();
+        Ok(base_offset)
+    }
+
+    /// Append exact raw RecordBatch v2 frames fetched by a follower replica from the leader.
+    pub fn append_follower_batches(&self, raw_records: &[u8], leader_hw: i64) -> Result<i64> {
+        let now = now_epoch_ms();
+        let mut g = self.inner.write();
+
+        let mut pos = 0usize;
+        while pos < raw_records.len() {
+            let slice = &raw_records[pos..];
+            let meta = parse_batch_v2_header(slice, true)?;
+            let frame_len = meta.total_len();
+            let frame = &slice[..frame_len];
+            pos += frame_len;
+
+            let expected_leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            if meta.last_offset() < expected_leo {
+                // Already have this batch — skip idempotently.
+                continue;
+            }
+            if meta.base_offset != expected_leo {
+                return Err(StorageError::OffsetOutOfRange {
+                    requested: meta.base_offset,
+                    earliest: g.log_start_offset,
+                    latest: expected_leo,
+                });
+            }
+
+            Self::maybe_roll_segment(&mut g, frame_len as u64, now)?;
+            g.producer_state
+                .assign_leader_epoch(meta.partition_leader_epoch, meta.base_offset);
+            Self::append_frame_locked(&mut g, frame, &meta, now)?;
+
+            if meta.is_control_batch() {
+                if let Some(is_commit) = decode_control_marker_type(frame) {
+                    g.producer_state.record_control_batch(
+                        meta.producer_id,
+                        meta.producer_epoch,
+                        0,
+                        meta.base_offset,
+                        is_commit,
+                        meta.max_timestamp,
+                    );
+                }
+            } else {
+                g.producer_state.record_data_batch(
+                    meta.producer_id,
+                    meta.producer_epoch,
+                    meta.base_sequence,
+                    meta.last_sequence(),
+                    meta.base_offset,
+                    meta.last_offset(),
+                    meta.max_timestamp,
+                    meta.is_transactional(),
+                );
+            }
+        }
+
+        let new_leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.high_watermark = leader_hw.clamp(g.log_start_offset, new_leo);
+        g.producer_state.persist(&g.dir)?;
+        drop(g);
+        self.append_notify.notify_waiters();
+        Ok(new_leo)
+    }
+
+    /// Read RecordBatch v2 frames starting at `fetch_offset` respecting `isolation_level` and `max_bytes`.
+    ///
+    /// When `is_follower` is true, reads up to LEO instead of HW/LSO so followers can replicate
+    /// uncommitted leader records and advance HW.
+    pub fn read(
+        &self,
+        fetch_offset: i64,
+        max_bytes: usize,
+        isolation_level: IsolationLevel,
+        is_follower: bool,
+        allow_single_oversize: bool,
+    ) -> Result<ReadResult> {
+        let g = self.inner.read();
+        let leo = g
+            .segments
+            .last()
+            .map(|s| s.next_offset)
+            .unwrap_or(g.log_start_offset);
+        let hw = g.high_watermark;
+        let lso = match g.producer_state.first_unstable_offset() {
+            Some(u) => hw.min(u),
+            None => hw,
+        };
+
+        if fetch_offset < g.log_start_offset || fetch_offset > leo {
+            return Err(StorageError::OffsetOutOfRange {
+                requested: fetch_offset,
+                earliest: g.log_start_offset,
+                latest: leo,
+            });
+        }
+
+        let max_visible_offset = if is_follower {
+            leo
+        } else {
+            match isolation_level {
+                IsolationLevel::ReadUncommitted => hw,
+                IsolationLevel::ReadCommitted => lso,
+            }
+        };
+
+        if fetch_offset >= max_visible_offset || max_bytes == 0 {
+            return Ok(ReadResult {
+                records: Bytes::new(),
+                high_watermark: hw,
+                last_stable_offset: lso,
+                log_start_offset: g.log_start_offset,
+                aborted_transactions: Vec::new(),
+            });
+        }
+
+        // Locate the first segment that may contain `fetch_offset` and read sequentially across segments.
+        let mut combined = BytesMut::new();
+        let mut cursor_offset = fetch_offset;
+        let mut remaining = max_bytes;
+
+        for seg in &g.segments {
+            if seg.next_offset <= cursor_offset {
+                continue;
+            }
+            if seg.base_offset >= max_visible_offset {
+                break;
+            }
+            let chunk = seg.read_batches(
+                cursor_offset,
+                max_visible_offset,
+                remaining,
+                allow_single_oversize && combined.is_empty(),
+            )?;
+            if chunk.is_empty() {
+                break;
+            }
+            // Advance cursor past the last batch in chunk.
+            let mut pos = 0usize;
+            while pos < chunk.len() {
+                let meta = parse_batch_v2_header(&chunk[pos..], false)?;
+                cursor_offset = meta.next_offset();
+                pos += meta.total_len();
+            }
+            combined.extend_from_slice(&chunk);
+            if combined.len() >= max_bytes {
+                break;
+            }
+            remaining = max_bytes.saturating_sub(combined.len());
+        }
+
+        let aborted_transactions =
+            if !is_follower && isolation_level == IsolationLevel::ReadCommitted {
+                g.producer_state
+                    .aborted_transactions_in_range(fetch_offset, cursor_offset.max(fetch_offset))
+            } else {
+                Vec::new()
+            };
+
+        Ok(ReadResult {
+            records: combined.freeze(),
+            high_watermark: hw,
+            last_stable_offset: lso,
+            log_start_offset: g.log_start_offset,
+            aborted_transactions,
+        })
+    }
+
+    /// Kafka `ListOffsets` implementation (`EARLIEST`, `LATEST`, `MAX_TIMESTAMP`, or specific timestamp).
+    /// Returns `(offset, timestamp, leader_epoch)`.
+    pub fn list_offsets(
+        &self,
+        timestamp: i64,
+        isolation_level: IsolationLevel,
+    ) -> Result<(i64, i64, i32)> {
+        let g = self.inner.read();
+        let hw = g.high_watermark;
+        let lso = match g.producer_state.first_unstable_offset() {
+            Some(u) => hw.min(u),
+            None => hw,
+        };
+        let visible_end = match isolation_level {
+            IsolationLevel::ReadUncommitted => hw,
+            IsolationLevel::ReadCommitted => lso,
+        };
+        let latest_epoch = g
+            .producer_state
+            .leader_epochs
+            .last()
+            .map(|e| e.epoch)
+            .unwrap_or(0);
+
+        match timestamp {
+            EARLIEST_TIMESTAMP | EARLIEST_LOCAL_TIMESTAMP => Ok((g.log_start_offset, -1, 0)),
+            LATEST_TIMESTAMP => Ok((visible_end, -1, latest_epoch)),
+            MAX_TIMESTAMP => {
+                let mut best_ts = -1i64;
+                let mut best_off = -1i64;
+                for seg in &g.segments {
+                    if seg.max_timestamp > best_ts && seg.max_timestamp_offset < visible_end {
+                        best_ts = seg.max_timestamp;
+                        best_off = seg.max_timestamp_offset;
+                    }
+                }
+                Ok((best_off, best_ts, latest_epoch))
+            }
+            ts => {
+                for seg in &g.segments {
+                    if let Some(found) = seg.find_offset_by_timestamp(ts, visible_end)? {
+                        return Ok(found);
+                    }
+                }
+                Ok((-1, -1, -1))
+            }
+        }
+    }
+
+    /// Kafka `OffsetForLeaderEpoch` lookup.
+    pub fn offset_for_leader_epoch(&self, leader_epoch: i32) -> (i32, i64) {
+        let g = self.inner.read();
+        let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.producer_state.end_offset_for_epoch(leader_epoch, leo)
+    }
+
+    /// Kafka `DeleteRecords`: advance `log_start_offset` up to `target_offset` (or HW if `-1`)
+    /// and immediately delete any closed segments completely below the new start offset.
+    pub fn delete_records_before(&self, target_offset: i64) -> Result<i64> {
+        let mut g = self.inner.write();
+        let hw = g.high_watermark;
+        let desired = if target_offset == -1 {
+            hw
+        } else if target_offset > hw {
+            return Err(StorageError::OffsetOutOfRange {
+                requested: target_offset,
+                earliest: g.log_start_offset,
+                latest: hw,
+            });
+        } else {
+            target_offset
+        };
+
+        if desired > g.log_start_offset {
+            g.log_start_offset = desired;
+            // Remove closed segments completely below the new log_start_offset.
+            while g.segments.len() > 1 && g.segments[0].next_offset <= g.log_start_offset {
+                let removed = g.segments.remove(0);
+                removed.delete_files()?;
+            }
+            let start = g.log_start_offset;
+            let dir = g.dir.clone();
+            g.producer_state.prune_below(start);
+            g.producer_state.persist(&dir)?;
+        }
+        Ok(g.log_start_offset)
+    }
+
+    /// Truncate log entries at or above `target_offset` (used on follower leader failover).
+    pub fn truncate_to(&self, target_offset: i64) -> Result<()> {
+        let mut g = self.inner.write();
+        let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        if target_offset >= leo {
+            return Ok(());
+        }
+
+        // Remove segments completely at or above target_offset (always keep at least 1 segment).
+        while g.segments.len() > 1 && g.segments.last().unwrap().base_offset >= target_offset {
+            if let Some(removed) = g.segments.pop() {
+                removed.delete_files()?;
+            }
+        }
+        if let Some(last) = g.segments.last_mut() {
+            last.truncate_to(target_offset)?;
+        }
+        let new_leo = g
+            .segments
+            .last()
+            .map(|s| s.next_offset)
+            .unwrap_or(g.log_start_offset);
+        if g.high_watermark > new_leo {
+            g.high_watermark = new_leo;
+        }
+        g.producer_state.truncate_to(target_offset);
+        g.producer_state.persist(&g.dir)?;
+        Ok(())
+    }
+
+    /// Execute retention (time, bytes, smart disk %) and log compaction policies.
+    pub fn run_maintenance(&self) -> Result<CleanupStats> {
+        let now = now_epoch_ms();
+        let mut g = self.inner.write();
+        let dir = g.dir.clone();
+        let cfg = g.config.clone();
+
+        let del_stats = run_delete_retention(&dir, &mut g.segments, &cfg, now)?;
+        let cmp_stats = run_log_compaction(&dir, &mut g.segments, &cfg, now)?;
+
+        if let Some(first) = g.segments.first()
+            && first.base_offset > g.log_start_offset
+        {
+            g.log_start_offset = first.base_offset;
+            let start = g.log_start_offset;
+            g.producer_state.prune_below(start);
+            g.producer_state.persist(&dir)?;
+        }
+
+        Ok(CleanupStats {
+            segments_deleted: del_stats.segments_deleted,
+            bytes_freed: del_stats.bytes_freed + cmp_stats.bytes_freed,
+            segments_compacted: cmp_stats.segments_compacted,
+            records_removed_by_compaction: cmp_stats.records_removed_by_compaction,
+        })
+    }
+
+    /// Force roll the active segment (useful for testing retention and compaction).
+    pub fn force_roll_segment(&self) -> Result<()> {
+        let now = now_epoch_ms();
+        let mut g = self.inner.write();
+        let next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        if let Some(active) = g.segments.last_mut()
+            && active.size_bytes == 0
+        {
+            return Ok(());
+        }
+        let new_seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now)?;
+        g.segments.push(new_seg);
+        Ok(())
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.inner.read().segments.len()
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.inner
+            .read()
+            .segments
+            .iter()
+            .map(|s| s.size_bytes)
+            .sum()
+    }
+
+    pub fn describe_producers(&self) -> Vec<ActiveProducerInfo> {
+        self.inner.read().producer_state.active_producers()
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        let mut g = self.inner.write();
+        for seg in &mut g.segments {
+            seg.flush()?;
+        }
+        g.unflushed_messages = 0;
+        g.last_flush_ms = now_epoch_ms();
+        Ok(())
+    }
+
+    /// Remove the entire partition directory from disk (used by `DeleteTopics`).
+    pub fn delete(self) -> Result<()> {
+        let dir = self.inner.read().dir.clone();
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn maybe_roll_segment(
+        g: &mut PartitionLogInner,
+        incoming_bytes: u64,
+        now_ms: i64,
+    ) -> Result<()> {
+        let need_roll = if let Some(active) = g.segments.last() {
+            active.size_bytes > 0
+                && (active.size_bytes + incoming_bytes > g.config.segment_bytes
+                    || (g.config.segment_ms > 0
+                        && now_ms.saturating_sub(active.created_ms) >= g.config.segment_ms))
+        } else {
+            true
+        };
+        if need_roll {
+            let next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            if let Some(active) = g.segments.last_mut() {
+                active.flush()?;
+            }
+            let seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now_ms)?;
+            g.segments.push(seg);
+        }
+        Ok(())
+    }
+
+    fn append_frame_locked(
+        g: &mut PartitionLogInner,
+        frame: &[u8],
+        meta: &BatchMeta,
+        now_ms: i64,
+    ) -> Result<()> {
+        let active = g
+            .segments
+            .last_mut()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("no active segment")))?;
+        active.append(frame, meta)?;
+        g.unflushed_messages += meta.records_count.max(1) as u64;
+        let should_flush = g.unflushed_messages >= g.config.flush_messages
+            || (g.config.flush_ms >= 0
+                && now_ms.saturating_sub(g.last_flush_ms) >= g.config.flush_ms);
+        if should_flush {
+            active.flush()?;
+            g.unflushed_messages = 0;
+            g.last_flush_ms = now_ms;
+        }
+        Ok(())
+    }
+}
+
+/// Format a partition directory path `<data_dir>/<topic>-<partition>`.
+pub fn partition_dir(data_dir: &Path, topic: &str, partition: i32) -> PathBuf {
+    data_dir.join(format!("{topic}-{partition}"))
+}

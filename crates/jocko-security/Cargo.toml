@@ -1,0 +1,29 @@
+[package]
+name = "jocko-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TLS/mTLS, SASL (PLAIN/SCRAM), and Kafka ACL authorizer for Jocko"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+pbkdf2.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
