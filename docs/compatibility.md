@@ -1,6 +1,6 @@
 # Apache Kafka Feature & Protocol Compatibility Matrix
 
-Jocko is a single-binary, ZooKeeper-free Kafka-compatible broker written in Rust. It speaks the standard Apache Kafka binary wire protocol so existing Kafka clients, admin tools, and CLIs work out of the box.
+Jocko is a single-binary, ZooKeeper-free broker written in Rust. The API table describes its Kafka wire handlers; the [CLI](#apache-kafka-402-command-line-tools) and [Ducktape](#apache-kafka-ducktape-system-tests) results below describe what was actually tested.
 
 ## Wire Protocol API Support (51 APIs)
 
@@ -87,7 +87,7 @@ Advertised via `ApiVersions` (API key `18`), matching [`crates/jocko-broker/src/
 - **Transactions (EOS)**: `InitProducerId`, `AddPartitionsToTxn`, `AddOffsetsToTxn`, `TxnOffsetCommit`, `EndTxn`, `WriteTxnMarkers`, `COMMIT`/`ABORT` control batches, `read_committed` LSO clamping & `aborted_transactions` response lists, `require_stable` offset fetches, and automatic abort on transaction timeout.
 
 ### Security & Governance (`jocko-security`)
-- **Transport security**: `PLAINTEXT`, `SSL` (TLS 1.2/1.3 via `rustls` + `ring`, optional/required mTLS with X.509 CN principal extraction), `SASL_PLAINTEXT`, `SASL_SSL`.
+- **Transport security**: `PLAINTEXT`, `SSL` (TLS 1.2/1.3 via `rustls` + `ring`, optional/required mTLS with X.509 subject DN principals), `SASL_PLAINTEXT`, `SASL_SSL`.
 - **Authentication**: SASL `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` (RFC 5802 / RFC 7677) with constant-time verification and dynamic Raft-replicated SCRAM credentials (`DescribeUserScramCredentials` / `AlterUserScramCredentials`).
 - **Authorization**: Kafka `StandardAuthorizer`-compatible ACL evaluation (`Literal` and `Prefixed` patterns, explicit `Deny` overrides `Allow`, super-user bypass, implied `Describe`/`DescribeConfigs`, `allow_everyone_if_no_acl_found`).
 - **Quotas**: Per-user and per-client-id `producer_byte_rate` and `consumer_byte_rate` token-window throttling (`throttle_time_ms`).
@@ -104,6 +104,250 @@ Automated integration tests in [`crates/jocko-broker/tests/`](../crates/jocko-br
 - **`librdkafka` (`rdkafka 0.40`)**: AdminClient topic creation/deletion, idempotent Zstd producer, classic consumer group rebalance & sync offset commits, broker restart offset resumption, transactional EOS commit & abort with `isolation.level=read_committed`, `SASL_PLAINTEXT` (`PLAIN`), and `SASL_SSL` (`SCRAM-SHA-256` with server certificate verification).
 - **`rskafka 0.6`**: Topic creation, all 5 compression codecs (`none`, `gzip`, `snappy`, `lz4`, `zstd`), `ListOffsets`, and `Fetch`.
 - **Direct Kafka wire-protocol test suite**: All major protocol flows, Fetch Purgatory, KIP-227 Incremental Fetch Sessions, TLS listener, ACL enforcement, dynamic SCRAM admin, quotas, quorum/cluster introspection, and 3-broker Raft replication + leader failover.
+
+### Apache Kafka 4.0.2 command-line tools
+
+Run `make kafka-cli-compat` with Python 3.10+ and Docker Compose v2. The
+suite creates three Jocko brokers on a private network, waits for all three to
+report the same controller, runs the Java tools, then removes its containers
+and data. To capture the individual results, add
+`CLI_ARGS="--report-json /tmp/kafka-cli-results.json"`. A failed assertion
+makes the target (and the PR check) fail.
+
+Observed: **18 passed, 0 failed, 1 skipped** (19 cases across the tools below).
+“Consumer” in the result column means KIP-848 (`group.protocol=consumer`).
+
+Official client image (multi-platform index):
+`docker.io/apache/kafka:4.0.2@sha256:836cafdad9f4825880d7cf1d5a21202915ae2527bd0ef1c3600c526ed7814d1f`.
+
+| Tool (in `/opt/kafka/bin`) | Result | Observed outcome |
+|---|---|---|
+| kafka-topics.sh | PASS | Created 3 partitions at RF 3, described leaders/ISR/config, expanded to 6, deleted. |
+| kafka-configs.sh | PASS | Added and removed topic overrides; read broker 1's configuration. |
+| kafka-consumer-groups.sh | PASS classic; PASS consumer | Observed committed offsets and zero lag, verified a live member's 3-partition assignment, reset and deleted offsets and groups. |
+| kafka-acls.sh | PASS | Added, listed and removed literal and prefixed ACLs. |
+| kafka-delete-records.sh | PASS | Low watermark advanced to 10; earliest offset 10; consumed offsets 10–19. |
+| kafka-leader-election.sh | PASS | Preferred election after replica reorder; verified broker 2 led the partition. |
+| kafka-reassign-partitions.sh | PASS | Expanded RF 2→3; verified replica order and full ISR on both partitions. |
+| kafka-log-dirs.sh | PASS | All three brokers returned log directories; found the expected partitions and nonzero bytes. |
+| kafka-metadata-quorum.sh | PASS | Status and replication output identified one leader and two followers. |
+| kafka-transactions.sh | PASS | Listed/described a transaction, queried producer state on leader and follower, searched for hanging transactions, consumed 60 committed records. |
+| kafka-client-quotas.sh | SKIP | No such executable in the pinned image. The separate quota test **passed** using the official `kafka-configs.sh` client/user quota commands. |
+| kafka-verifiable-producer.sh | PASS | 150 distinct values acknowledged with `acks=all` across all three partitions. |
+| kafka-verifiable-consumer.sh | PASS classic; PASS consumer | Each group consumed exactly those 150 values and committed offsets. |
+| kafka-producer-perf-test.sh | PASS | 1,000 LZ4 records acknowledged. |
+| kafka-consumer-perf-test.sh | PASS classic; PASS consumer | Each group consumed 1,000 records. These are correctness checks, not throughput benchmarks. |
+
+### Apache Kafka Ducktape system tests
+
+Run `make ducktape-compat` (manual; not a push check). The driver and SSH workers
+run only inside Compose, without privileged containers, host mounts or published
+ports. The harness uses Ducktape 0.12.0 and the test code from Apache Kafka
+[4.0.2 at 5d0fe56](https://github.com/apache/kafka/tree/5d0fe56677f97d9525843963f1ffe329d2b69433/tests/kafkatest).
+The client binaries come from the same image as the CLI tests. JockoService
+starts the Rust broker with an embedded controller rather than starting JVM
+brokers or separate KRaft controllers. It maps the tests' broker property
+overrides to TOML, checks `/readyz`, and samples `/metrics` instead of broker
+JMX. The quota cases retain their client-side measurements and assertions.
+
+For a single suite: `make ducktape-compat DUCKTAPE_ARGS="--suite replication --report-json /tmp/replication.json"`.
+The runner also accepts an upstream `--spec` and a JSON `--parameters` object.
+The runner selects upstream scenarios rather than every permutation: plaintext
+and SASL_SSL replication; client and broker bounces with Kafka's original
+transaction protocol (`use_transactions_v2=False`); and RF 3 reassignment
+from offset zero. No result is claimed for other permutations.
+
+**Two-broker failure:** `OffsetValidationTest.test_broker_failure` stops one of
+two brokers. Kafka's test has an independent controller; here those brokers
+are also the two Raft voters. The survivor lacks a majority. The resulting
+consumption timeouts are failures for this topology; adding a third broker in
+the adapter would change the test. They are distinct from the three-broker
+replication tests and from restarting a broker in a rolling bounce.
+
+No upstream `delete_records_test.py` exists in this source tree; the runner
+includes a supplemental low-watermark test. Upstream `authorizer_test.py`
+requires separate SSL/SASL listeners and GSSAPI; the single-listener ACL tests
+are supplemental, not passes for that upstream method.
+
+**Durability limit:** passing the transaction bounce cases does not establish
+exactly-once behavior during prolonged outages. If marker delivery exhausts its
+retry budget, the coordinator can still complete the transaction; failed Raft
+snapshot writes are not consistently reported back to clients. Do not rely on
+these tests as evidence that committed offsets and markers are atomic in that
+failure mode.
+
+Excluded: multi-listener rolling security upgrades, KRaft snapshot internals,
+Kerberos/GSSAPI and OAUTHBEARER, delegation tokens, JBOD, tiered storage,
+share groups, and JMX-only tests.
+
+**Observed Ducktape results (Kafka 4.0.2): 80 passed, 12 failed.** All 12
+failures are variants of the two-voter permanent broker loss case: 11 timed
+out waiting for consumption and one KIP-848/autocommit consumer timed out
+during shutdown. The full method hit the 30-minute harness limit; the final
+two variants were run individually. The target still exits nonzero on failures.
+
+The table records the last completed result per selected case during this change. The quorum and coordinator fields name upstream test parameters, not separate Jocko implementations. This is not an exhaustive Kafka compatibility claim.
+
+| Suite | Passed | Failed | Scope |
+|---|---:|---:|---|
+| `compression_test` | 1 | 0 | upstream |
+| `consumer_test` | 54 | 12 | upstream |
+| `delete_records_test` | 1 | 0 | supplemental |
+| `log_compaction_test` | 1 | 0 | upstream |
+| `quota_test` | 7 | 0 | upstream |
+| `reassign_partitions_test` | 3 | 0 | upstream |
+| `replication_test` | 5 | 0 | upstream |
+| `security_test` | 2 | 0 | upstream |
+| `single_listener_security_test` | 2 | 0 | supplemental |
+| `transactions_test` | 4 | 0 | upstream |
+
+<details>
+<summary>Individual Ducktape methods and parameters</summary>
+
+
+**compression_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_compressed_topic` | `compression_types=snappy,gzip,lz4,zstd,none; metadata_quorum=isolated` | PASS |
+
+**consumer_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_broker_failure` | `clean_shutdown=no; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=no` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=no; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=no; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=no; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=no` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=no; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=no; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=yes; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=no` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=yes; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=yes; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=yes; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=no` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=yes; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | FAIL — timed out waiting for consumption |
+| `test_broker_failure` | `clean_shutdown=yes; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | FAIL — consumer process did not stop before the deadline |
+| `test_broker_rolling_bounce` | `metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_broker_rolling_bounce` | `metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_broker_rolling_bounce` | `metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_consumer_bounce` | `clean_shutdown=yes; bounce_mode=all; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_consumer_bounce` | `clean_shutdown=yes; bounce_mode=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_consumer_bounce` | `clean_shutdown=yes; bounce_mode=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_consumer_bounce` | `clean_shutdown=yes; bounce_mode=rolling; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_consumer_bounce` | `clean_shutdown=yes; bounce_mode=rolling; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_consumer_bounce` | `clean_shutdown=yes; bounce_mode=rolling; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_consumer_failure` | `clean_shutdown=yes; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_consumer_failure` | `clean_shutdown=yes; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_consumer_failure` | `clean_shutdown=yes; enable_autocommit=no; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_consumer_failure` | `clean_shutdown=yes; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_consumer_failure` | `clean_shutdown=yes; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_consumer_failure` | `clean_shutdown=yes; enable_autocommit=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=1; fencing_stage=all; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=1; fencing_stage=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=1; fencing_stage=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=1; fencing_stage=stable; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=1; fencing_stage=stable; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=1; fencing_stage=stable; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=2; fencing_stage=all; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=2; fencing_stage=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=2; fencing_stage=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=2; fencing_stage=stable; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=2; fencing_stage=stable; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_fencing_static_consumer` | `num_conflict_consumers=2; fencing_stage=stable; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_group_consumption` | `metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_group_consumption` | `metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_group_consumption` | `metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=no; bounce_mode=all; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=no; bounce_mode=all; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=no; bounce_mode=rolling; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=no; bounce_mode=rolling; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=yes; bounce_mode=all; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=yes; bounce_mode=all; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=yes; bounce_mode=rolling; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_static_consumer_bounce_with_eager_assignment` | `clean_shutdown=yes; static_membership=yes; bounce_mode=rolling; num_bounces=5; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_static_consumer_persisted_after_rejoin` | `bounce_mode=all; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_static_consumer_persisted_after_rejoin` | `bounce_mode=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_static_consumer_persisted_after_rejoin` | `bounce_mode=all; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_static_consumer_persisted_after_rejoin` | `bounce_mode=rolling; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_static_consumer_persisted_after_rejoin` | `bounce_mode=rolling; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_static_consumer_persisted_after_rejoin` | `bounce_mode=rolling; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_valid_assignment` | `assignment_strategy=CooperativeStickyAssignor; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_valid_assignment` | `assignment_strategy=CooperativeStickyAssignor; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_valid_assignment` | `assignment_strategy=RangeAssignor; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_valid_assignment` | `assignment_strategy=RangeAssignor; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_valid_assignment` | `assignment_strategy=RoundRobinAssignor; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_valid_assignment` | `assignment_strategy=RoundRobinAssignor; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_valid_assignment` | `assignment_strategy=StickyAssignor; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_valid_assignment` | `assignment_strategy=StickyAssignor; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=classic` | PASS |
+| `test_valid_assignment` | `metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer; group_remote_assignor=range` | PASS |
+| `test_valid_assignment` | `metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer; group_remote_assignor=uniform` | PASS |
+
+**delete_records_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_low_watermark` | `default` | PASS |
+
+**log_compaction_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_log_compaction` | `metadata_quorum=isolated` | PASS |
+
+**quota_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_quota` | `quota_type=(user, client-id); override_quota=no; metadata_quorum=isolated` | PASS |
+| `test_quota` | `quota_type=(user, client-id); override_quota=yes; metadata_quorum=isolated` | PASS |
+| `test_quota` | `quota_type=client-id; consumer_num=2; metadata_quorum=isolated` | PASS |
+| `test_quota` | `quota_type=client-id; override_quota=no; metadata_quorum=isolated` | PASS |
+| `test_quota` | `quota_type=client-id; override_quota=yes; metadata_quorum=isolated` | PASS |
+| `test_quota` | `quota_type=user; override_quota=no; metadata_quorum=isolated` | PASS |
+| `test_quota` | `quota_type=user; override_quota=yes; metadata_quorum=isolated` | PASS |
+
+**reassign_partitions_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_reassign_partitions` | `bounce_brokers=no; reassign_from_offset_zero=yes; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_reassign_partitions` | `bounce_brokers=no; reassign_from_offset_zero=yes; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+| `test_reassign_partitions` | `bounce_brokers=yes; reassign_from_offset_zero=yes; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+
+**replication_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_replication_with_broker_failure` | `failure_mode=clean_bounce; security_protocol=PLAINTEXT; broker_type=leader; enable_idempotence=yes; metadata_quorum=isolated` | PASS |
+| `test_replication_with_broker_failure` | `failure_mode=clean_shutdown; security_protocol=PLAINTEXT; broker_type=leader; enable_idempotence=yes; metadata_quorum=isolated` | PASS |
+| `test_replication_with_broker_failure` | `failure_mode=hard_bounce; security_protocol=PLAINTEXT; broker_type=leader; enable_idempotence=yes; metadata_quorum=isolated` | PASS |
+| `test_replication_with_broker_failure` | `failure_mode=hard_bounce; security_protocol=SASL_SSL; broker_type=leader; client_sasl_mechanism=PLAIN; interbroker_sasl_mechanism=PLAIN; metadata_quorum=isolated` | PASS |
+| `test_replication_with_broker_failure` | `failure_mode=hard_shutdown; security_protocol=PLAINTEXT; broker_type=leader; enable_idempotence=yes; metadata_quorum=isolated` | PASS |
+
+**security_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_client_ssl_endpoint_validation_failure` | `security_protocol=SSL; interbroker_security_protocol=PLAINTEXT; metadata_quorum=isolated; use_new_coordinator=no` | PASS |
+| `test_client_ssl_endpoint_validation_failure` | `security_protocol=SSL; interbroker_security_protocol=PLAINTEXT; metadata_quorum=isolated; use_new_coordinator=yes; group_protocol=consumer` | PASS |
+
+**single_listener_security_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_single_listener_acl_enforcement` | `security_protocol=SASL_PLAINTEXT; sasl_mechanism=PLAIN; metadata_quorum=combined` | PASS |
+| `test_single_listener_acl_enforcement` | `security_protocol=SASL_SSL; sasl_mechanism=SCRAM-SHA-256; metadata_quorum=combined` | PASS |
+
+**transactions_test**
+
+| Method | Parameters | Result |
+|---|---|---|
+| `test_transactions` | `failure_mode=clean_bounce; bounce_target=brokers; check_order=yes; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=no; use_transactions_v2=no` | PASS |
+| `test_transactions` | `failure_mode=clean_bounce; bounce_target=clients; check_order=yes; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=no; use_transactions_v2=no` | PASS |
+| `test_transactions` | `failure_mode=hard_bounce; bounce_target=brokers; check_order=no; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=yes; group_protocol=consumer; use_transactions_v2=no` | PASS |
+| `test_transactions` | `failure_mode=hard_bounce; bounce_target=clients; check_order=no; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=yes; group_protocol=consumer; use_transactions_v2=no` | PASS |
+
+</details>
 
 ## Known Differences & Non-Goals
 
