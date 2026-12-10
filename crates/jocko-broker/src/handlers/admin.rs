@@ -996,6 +996,8 @@ pub fn handle_describe_topic_partitions(
                         .with_leader_epoch(p.leader_epoch)
                         .with_replica_nodes(p.replicas.iter().copied().map(Into::into).collect())
                         .with_isr_nodes(p.isr.iter().copied().map(Into::into).collect())
+                        .with_eligible_leader_replicas(Some(Vec::new()))
+                        .with_last_known_elr(Some(Vec::new()))
                         .with_offline_replicas(
                             p.offline_replicas.iter().copied().map(Into::into).collect(),
                         )
@@ -1170,19 +1172,85 @@ pub async fn handle_alter_partition_reassignments(
             };
             let code = if let Some(new_reps) = p.replicas {
                 let ids: Vec<i32> = new_reps.into_iter().map(|b| b.0).collect();
-                if ids.is_empty() || ids.iter().any(|id| !meta.brokers.contains_key(id)) {
+                let mut seen = std::collections::HashSet::new();
+                let has_dups = ids.iter().any(|id| !seen.insert(*id));
+                if ids.is_empty() || has_dups || ids.iter().any(|id| !meta.brokers.contains_key(id))
+                {
                     ResponseError::InvalidReplicaAssignment.code()
                 } else {
-                    let new_leader = if ids.contains(&pmeta.leader) {
-                        pmeta.leader
+                    // KIP-455 two-phase reassignment:
+                    // - If all target replicas are already in ISR, complete immediately (preserving
+                    //   current leader if it stays in target, otherwise moving to target[0]).
+                    // - Otherwise keep current leader and ISR intact, expand `replicas` to the
+                    //   union(target, old_replicas), and track adding/removing replicas until
+                    //   every target replica catches up into ISR.
+                    let old_replicas: Vec<i32> = pmeta
+                        .replicas
+                        .iter()
+                        .copied()
+                        .filter(|r| !pmeta.adding_replicas.contains(r))
+                        .collect();
+                    let adding: Vec<i32> = ids
+                        .iter()
+                        .copied()
+                        .filter(|r| !old_replicas.contains(r))
+                        .collect();
+                    let removing: Vec<i32> = old_replicas
+                        .iter()
+                        .copied()
+                        .filter(|r| !ids.contains(r))
+                        .collect();
+                    let all_target_in_isr = ids.iter().all(|r| pmeta.isr.contains(r));
+
+                    let (
+                        new_leader,
+                        new_epoch,
+                        final_replicas,
+                        final_isr,
+                        final_adding,
+                        final_removing,
+                    ) = if all_target_in_isr {
+                        let leader = if ids.contains(&pmeta.leader) {
+                            pmeta.leader
+                        } else {
+                            ids[0]
+                        };
+                        let epoch = if leader != pmeta.leader {
+                            pmeta.leader_epoch + 1
+                        } else {
+                            pmeta.leader_epoch
+                        };
+                        let isr: Vec<i32> = pmeta
+                            .isr
+                            .iter()
+                            .copied()
+                            .filter(|r| ids.contains(r))
+                            .collect();
+                        (leader, epoch, ids, isr, vec![], vec![])
                     } else {
-                        ids[0]
+                        let mut union_replicas = ids.clone();
+                        for &r in &removing {
+                            if !union_replicas.contains(&r) {
+                                union_replicas.push(r);
+                            }
+                        }
+                        (
+                            pmeta.leader,
+                            pmeta.leader_epoch,
+                            union_replicas,
+                            pmeta.isr.clone(),
+                            adding,
+                            removing,
+                        )
                     };
-                    let new_epoch = if new_leader != pmeta.leader {
-                        pmeta.leader_epoch + 1
-                    } else {
-                        pmeta.leader_epoch
-                    };
+
+                    let final_offline: Vec<i32> = pmeta
+                        .offline_replicas
+                        .iter()
+                        .copied()
+                        .filter(|r| final_replicas.contains(r))
+                        .collect();
+
                     match broker
                         .raft
                         .apply(MetadataCommand::UpdatePartitionState {
@@ -1190,11 +1258,11 @@ pub async fn handle_alter_partition_reassignments(
                             partition: p.partition_index,
                             leader: new_leader,
                             leader_epoch: new_epoch,
-                            replicas: ids.clone(),
-                            isr: ids,
-                            offline_replicas: vec![],
-                            adding_replicas: vec![],
-                            removing_replicas: vec![],
+                            replicas: final_replicas,
+                            isr: final_isr,
+                            offline_replicas: final_offline,
+                            adding_replicas: final_adding,
+                            removing_replicas: final_removing,
                         })
                         .await
                     {
@@ -1205,8 +1273,48 @@ pub async fn handle_alter_partition_reassignments(
                         Err(_) => ResponseError::UnknownServerError.code(),
                     }
                 }
+            } else if !pmeta.adding_replicas.is_empty() || !pmeta.removing_replicas.is_empty() {
+                // Cancel ongoing reassignment: revert to original replica set.
+                let original_replicas: Vec<i32> = pmeta
+                    .replicas
+                    .iter()
+                    .copied()
+                    .filter(|r| !pmeta.adding_replicas.contains(r))
+                    .collect();
+                let final_isr: Vec<i32> = pmeta
+                    .isr
+                    .iter()
+                    .copied()
+                    .filter(|r| original_replicas.contains(r))
+                    .collect();
+                let final_offline: Vec<i32> = pmeta
+                    .offline_replicas
+                    .iter()
+                    .copied()
+                    .filter(|r| original_replicas.contains(r))
+                    .collect();
+                match broker
+                    .raft
+                    .apply(MetadataCommand::UpdatePartitionState {
+                        topic: tname.to_string(),
+                        partition: p.partition_index,
+                        leader: pmeta.leader,
+                        leader_epoch: pmeta.leader_epoch,
+                        replicas: original_replicas,
+                        isr: final_isr,
+                        offline_replicas: final_offline,
+                        adding_replicas: vec![],
+                        removing_replicas: vec![],
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        broker.reconcile_local_replicas();
+                        0
+                    }
+                    Err(_) => ResponseError::UnknownServerError.code(),
+                }
             } else {
-                // Cancel ongoing reassignment -> none active
                 ResponseError::NoReassignmentInProgress.code()
             };
             pres.push(

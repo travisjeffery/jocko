@@ -412,7 +412,7 @@ async fn admin_apis_configs_quotas_quorum_and_groups() {
     .unwrap();
     assert_eq!(cp.results[0].error_code, 0);
 
-    // DescribeTopicPartitions (KIP-966)
+    // DescribeTopicPartitions (KIP-966) — must return non-null ELR arrays for Kafka 4.0 AdminClient
     let dtp: DescribeTopicPartitionsResponse = send_kafka_rpc(
         &addr,
         ApiKey::DescribeTopicPartitions,
@@ -427,6 +427,10 @@ async fn admin_apis_configs_quotas_quorum_and_groups() {
     .await
     .unwrap();
     assert_eq!(dtp.topics[0].partitions.len(), 4);
+    for p in &dtp.topics[0].partitions {
+        assert_eq!(p.eligible_leader_replicas, Some(Vec::new()));
+        assert_eq!(p.last_known_elr, Some(Vec::new()));
+    }
 
     // IncrementalAlterConfigs (including Jocko smart retention.disk.percent!)
     let iac: IncrementalAlterConfigsResponse = send_kafka_rpc(
@@ -739,7 +743,53 @@ async fn admin_apis_configs_quotas_quorum_and_groups() {
     assert_eq!(k848_desc.groups[0].error_code, 0);
     assert_eq!(k848_desc.groups[0].group_state.as_str(), "Stable");
 
-    // ListGroups shows both classic and KIP-848 consumer groups
+    // Commit offsets for the KIP-848 group and verify ListGroups does not duplicate it as classic,
+    // and OffsetDelete rejects deletion while the KIP-848 group is non-empty.
+    let oc_k848: OffsetCommitResponse = send_kafka_rpc(
+        &addr,
+        ApiKey::OffsetCommit,
+        9,
+        191,
+        "k848-client",
+        &OffsetCommitRequest::default()
+            .with_group_id(GroupId::from(StrBytes::from_static_str("grp-kip848")))
+            .with_generation_id_or_member_epoch(k848_hb.member_epoch)
+            .with_member_id(k848_hb.member_id.unwrap_or_default())
+            .with_topics(vec![
+                OffsetCommitRequestTopic::default()
+                    .with_name(TopicName::from(StrBytes::from_static_str("payments")))
+                    .with_partitions(vec![
+                        OffsetCommitRequestPartition::default()
+                            .with_partition_index(0)
+                            .with_committed_offset(7),
+                    ]),
+            ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oc_k848.topics[0].partitions[0].error_code, 0);
+
+    let od_k848: OffsetDeleteResponse = send_kafka_rpc(
+        &addr,
+        ApiKey::OffsetDelete,
+        0,
+        192,
+        "admin",
+        &OffsetDeleteRequest::default()
+            .with_group_id(GroupId::from(StrBytes::from_static_str("grp-kip848")))
+            .with_topics(vec![
+                OffsetDeleteRequestTopic::default()
+                    .with_name(TopicName::from(StrBytes::from_static_str("payments")))
+                    .with_partitions(vec![
+                        OffsetDeleteRequestPartition::default().with_partition_index(0),
+                    ]),
+            ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(od_k848.error_code, ResponseError::NonEmptyGroup.code());
+
+    // ListGroups shows both classic and KIP-848 consumer groups without duplicating KIP-848 as classic
     let lg: ListGroupsResponse = send_kafka_rpc(
         &addr,
         ApiKey::ListGroups,
@@ -751,6 +801,13 @@ async fn admin_apis_configs_quotas_quorum_and_groups() {
     .await
     .unwrap();
     assert_eq!(lg.groups.len(), 2);
+    let kip848_entries: Vec<_> = lg
+        .groups
+        .iter()
+        .filter(|g| g.group_id.as_str() == "grp-kip848")
+        .collect();
+    assert_eq!(kip848_entries.len(), 1);
+    assert_eq!(kip848_entries[0].group_type.as_str(), "consumer");
 
     let dg: DescribeGroupsResponse = send_kafka_rpc(
         &addr,

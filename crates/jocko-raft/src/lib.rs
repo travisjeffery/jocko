@@ -7,9 +7,10 @@ pub mod storage;
 
 pub use node::{QuorumInfo, QuorumReplicaInfo, RaftController, RaftControllerConfig};
 pub use state::{
-    AclRecord, BrokerRegistration, ClientQuotaRecord, ClusterMetadata, CommittedOffsetRecord,
-    MetadataCommand, MetadataResponse, PartitionMetadata, RaftPeerNode, ScramCredentialRecord,
-    TopicMetadata, TransactionRecord, TypeConfig,
+    AclRecord, BrokerRegistration, ClassicGroupMemberRecord, ClassicGroupRecord, ClientQuotaRecord,
+    ClusterMetadata, CommittedOffsetRecord, Kip848GroupRecord, Kip848MemberRecord, MetadataCommand,
+    MetadataResponse, PartitionMetadata, RaftPeerNode, ScramCredentialRecord, TopicMetadata,
+    TransactionRecord, TypeConfig,
 };
 
 #[cfg(test)]

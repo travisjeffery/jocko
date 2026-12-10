@@ -1,23 +1,73 @@
 use crate::broker::BrokerState;
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
+use jocko_security::{SaslClientSession, SaslMechanism, connect_tls};
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::offset_for_leader_epoch_request::{
     OffsetForLeaderPartition, OffsetForLeaderTopic,
 };
 use kafka_protocol::messages::{
     ApiKey, FetchRequest, FetchResponse, OffsetForLeaderEpochRequest, OffsetForLeaderEpochResponse,
-    RequestHeader, ResponseHeader, TopicName, WriteTxnMarkersRequest, WriteTxnMarkersResponse,
+    RequestHeader, ResponseHeader, SaslAuthenticateRequest, SaslAuthenticateResponse,
+    SaslHandshakeRequest, SaslHandshakeResponse, TopicName, WriteTxnMarkersRequest,
+    WriteTxnMarkersResponse,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, StrBytes};
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Duration, sleep, timeout};
+use tokio_rustls::client::TlsStream;
 
-/// Send a framed Kafka wire-protocol RPC over TCP and decode its response.
-pub async fn send_kafka_rpc<Req, Resp>(
-    addr: &str,
+enum InterBrokerStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for InterBrokerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for InterBrokerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn send_kafka_rpc_on_stream<S, Req, Resp>(
+    stream: &mut S,
     api_key: ApiKey,
     api_version: i16,
     correlation_id: i32,
@@ -25,12 +75,10 @@ pub async fn send_kafka_rpc<Req, Resp>(
     req: &Req,
 ) -> anyhow::Result<Resp>
 where
+    S: AsyncRead + AsyncWrite + Unpin,
     Req: Encodable + HeaderVersion,
     Resp: Decodable + HeaderVersion,
 {
-    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
-    let _ = stream.set_nodelay(true);
-
     let header = RequestHeader::default()
         .with_request_api_key(api_key as i16)
         .with_request_api_version(api_version)
@@ -56,7 +104,7 @@ where
     let mut resp_buf = vec![0u8; resp_len];
     timeout(Duration::from_secs(10), stream.read_exact(&mut resp_buf)).await??;
 
-    let mut cursor = bytes::Bytes::from(resp_buf);
+    let mut cursor = Bytes::from(resp_buf);
     let resp_header_ver = if api_key == ApiKey::ApiVersions {
         0
     } else {
@@ -67,16 +115,132 @@ where
     Ok(resp)
 }
 
-/// Forward a `WriteTxnMarkers` RPC to a remote partition leader broker.
+fn select_inter_broker_sasl_credentials(
+    broker: &BrokerState,
+) -> anyhow::Result<(SaslMechanism, String, String)> {
+    let config = &broker.config;
+    let user = config
+        .inter_broker_sasl_user
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("set inter_broker_sasl_user for SASL replication"))?;
+    let mech = config
+        .inter_broker_sasl_mechanism
+        .filter(|m| config.sasl_mechanisms.contains(m))
+        .ok_or_else(|| {
+            anyhow::anyhow!("set an enabled inter_broker_sasl_mechanism for replication")
+        })?;
+    let password = config
+        .sasl_users
+        .get(user)
+        .ok_or_else(|| anyhow::anyhow!("replication user not configured in sasl_users"))?;
+    Ok((mech, user.clone(), password.clone()))
+}
+
+async fn connect_inter_broker(
+    broker: &BrokerState,
+    addr: &str,
+    client_id: &str,
+) -> anyhow::Result<InterBrokerStream> {
+    let tcp = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    let _ = tcp.set_nodelay(true);
+
+    let mut stream = if broker.config.security_protocol.uses_tls() {
+        let connector = broker
+            .tls_connector
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("TLS protocol configured without TLS connector"))?;
+        let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+        let tls = timeout(Duration::from_secs(5), connect_tls(connector, host, tcp)).await??;
+        InterBrokerStream::Tls(Box::new(tls))
+    } else {
+        InterBrokerStream::Plain(tcp)
+    };
+
+    if broker.config.security_protocol.requires_sasl() {
+        let (mech, user, pass) = select_inter_broker_sasl_credentials(broker)?;
+        let hs_req = SaslHandshakeRequest::default()
+            .with_mechanism(StrBytes::from_static_str(mech.as_str()));
+        let hs_resp: SaslHandshakeResponse =
+            send_kafka_rpc_on_stream(&mut stream, ApiKey::SaslHandshake, 1, 1, client_id, &hs_req)
+                .await?;
+        if hs_resp.error_code != 0 {
+            anyhow::bail!(
+                "inter-broker SaslHandshake({}) failed with error_code {}",
+                mech.as_str(),
+                hs_resp.error_code
+            );
+        }
+
+        let mut client = SaslClientSession::new(mech, user, pass);
+        let mut next_bytes = Some(client.initial_response()?);
+        let mut corr = 2i32;
+        while let Some(auth_bytes) = next_bytes {
+            let auth_req =
+                SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(auth_bytes));
+            let auth_resp: SaslAuthenticateResponse = send_kafka_rpc_on_stream(
+                &mut stream,
+                ApiKey::SaslAuthenticate,
+                2,
+                corr,
+                client_id,
+                &auth_req,
+            )
+            .await?;
+            corr = corr.wrapping_add(1);
+            if auth_resp.error_code != 0 {
+                anyhow::bail!(
+                    "inter-broker SaslAuthenticate({}) failed with error_code {}: {:?}",
+                    mech.as_str(),
+                    auth_resp.error_code,
+                    auth_resp.error_message
+                );
+            }
+            next_bytes = client.step(&auth_resp.auth_bytes)?;
+        }
+    }
+
+    Ok(stream)
+}
+
+/// Send a framed Kafka wire-protocol RPC over plaintext TCP and decode its response.
+pub async fn send_kafka_rpc<Req, Resp>(
+    addr: &str,
+    api_key: ApiKey,
+    api_version: i16,
+    correlation_id: i32,
+    client_id: &str,
+    req: &Req,
+) -> anyhow::Result<Resp>
+where
+    Req: Encodable + HeaderVersion,
+    Resp: Decodable + HeaderVersion,
+{
+    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    let _ = stream.set_nodelay(true);
+    send_kafka_rpc_on_stream(
+        &mut stream,
+        api_key,
+        api_version,
+        correlation_id,
+        client_id,
+        req,
+    )
+    .await
+}
+
+/// Forward a `WriteTxnMarkers` RPC to a remote partition leader broker using the cluster's
+/// configured security protocol (PLAINTEXT, SSL, SASL_PLAINTEXT, or SASL_SSL).
 pub async fn send_write_txn_markers(
+    broker: &BrokerState,
     leader_addr: &str,
     req: &WriteTxnMarkersRequest,
 ) -> anyhow::Result<WriteTxnMarkersResponse> {
-    send_kafka_rpc(
-        leader_addr,
+    let mut stream = connect_inter_broker(broker, leader_addr, "jocko-txn-coordinator").await?;
+    send_kafka_rpc_on_stream(
+        &mut stream,
         ApiKey::WriteTxnMarkers,
         1,
-        1,
+        10,
         "jocko-txn-coordinator",
         req,
     )
@@ -86,8 +250,8 @@ pub async fn send_write_txn_markers(
 /// Background follower replication loop for a single `(topic, partition)` replica.
 ///
 /// Uses standard Kafka `OffsetForLeaderEpoch` (truncation check on leader change) and
-/// `Fetch` (with `replica_id = self.broker_id`) so the leader tracks follower LEO,
-/// advances HW, and expands ISR.
+/// `Fetch` (with `replica_id = self.broker_id`) over the broker's configured security
+/// protocol so the leader tracks follower LEO, advances HW, and expands ISR.
 pub async fn run_follower_fetcher(
     broker: Arc<BrokerState>,
     topic: String,
@@ -98,48 +262,64 @@ pub async fn run_follower_fetcher(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let client_id = format!("jocko-replica-{}", broker.config.broker_id);
-    let mut corr_id = 1i32;
+    let mut corr_id = 10i32;
+    let mut conn: Option<InterBrokerStream> = None;
 
     // Step 1: Truncation check via OffsetForLeaderEpoch before entering fetch loop.
     if let Ok(log) = broker.open_or_get_log(&topic, partition) {
         let local_leo = log.log_end_offset();
         if local_leo > 0 && leader_epoch > 0 {
-            let ofle_req = OffsetForLeaderEpochRequest::default()
-                .with_replica_id(broker.config.broker_id.into())
-                .with_topics(vec![
-                    OffsetForLeaderTopic::default()
-                        .with_topic(TopicName::from(StrBytes::from_string(topic.clone())))
-                        .with_partitions(vec![
-                            OffsetForLeaderPartition::default()
-                                .with_partition(partition)
-                                .with_current_leader_epoch(leader_epoch)
-                                .with_leader_epoch(leader_epoch),
-                        ]),
-                ]);
-            if let Ok(ofle_resp) = send_kafka_rpc::<_, OffsetForLeaderEpochResponse>(
-                &leader_addr,
-                ApiKey::OffsetForLeaderEpoch,
-                3,
-                corr_id,
-                &client_id,
-                &ofle_req,
-            )
-            .await
+            if conn.is_none()
+                && let Ok(stream) = connect_inter_broker(&broker, &leader_addr, &client_id).await
             {
-                corr_id = corr_id.wrapping_add(1);
-                for t in ofle_resp.topics {
-                    for p in t.partitions {
-                        if p.error_code == 0 && p.end_offset >= 0 && p.end_offset < local_leo {
-                            tracing::info!(
-                                broker_id = broker.config.broker_id,
-                                %topic,
-                                partition,
-                                from = local_leo,
-                                to = p.end_offset,
-                                "truncating follower log to match leader epoch end offset"
-                            );
-                            let _ = log.truncate_to(p.end_offset);
+                conn = Some(stream);
+            }
+            if let Some(stream) = conn.as_mut() {
+                let ofle_req = OffsetForLeaderEpochRequest::default()
+                    .with_replica_id(broker.config.broker_id.into())
+                    .with_topics(vec![
+                        OffsetForLeaderTopic::default()
+                            .with_topic(TopicName::from(StrBytes::from_string(topic.clone())))
+                            .with_partitions(vec![
+                                OffsetForLeaderPartition::default()
+                                    .with_partition(partition)
+                                    .with_current_leader_epoch(leader_epoch)
+                                    .with_leader_epoch(leader_epoch),
+                            ]),
+                    ]);
+                match send_kafka_rpc_on_stream::<_, _, OffsetForLeaderEpochResponse>(
+                    stream,
+                    ApiKey::OffsetForLeaderEpoch,
+                    3,
+                    corr_id,
+                    &client_id,
+                    &ofle_req,
+                )
+                .await
+                {
+                    Ok(ofle_resp) => {
+                        corr_id = corr_id.wrapping_add(1);
+                        for t in ofle_resp.topics {
+                            for p in t.partitions {
+                                if p.error_code == 0
+                                    && p.end_offset >= 0
+                                    && p.end_offset < local_leo
+                                {
+                                    tracing::info!(
+                                        broker_id = broker.config.broker_id,
+                                        %topic,
+                                        partition,
+                                        from = local_leo,
+                                        to = p.end_offset,
+                                        "truncating follower log to match leader epoch end offset"
+                                    );
+                                    let _ = log.truncate_to(p.end_offset);
+                                }
+                            }
                         }
+                    }
+                    Err(_) => {
+                        conn = None;
                     }
                 }
             }
@@ -158,6 +338,35 @@ pub async fn run_follower_fetcher(
                 _ = sleep(Duration::from_millis(200)) => continue,
             }
         };
+
+        if conn.is_none() {
+            let connect_fut = connect_inter_broker(&broker, &leader_addr, &client_id);
+            let connected = tokio::select! {
+                _ = stop_rx.changed() => break,
+                r = connect_fut => r,
+            };
+            match connected {
+                Ok(s) => {
+                    conn = Some(s);
+                    backoff_ms = 50;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        broker_id = broker.config.broker_id,
+                        leader_id,
+                        %topic,
+                        partition,
+                        "follower connect to {leader_addr} failed: {e}"
+                    );
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        _ = sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms * 2).min(1000);
+                    continue;
+                }
+            }
+        }
 
         let fetch_offset = log.log_end_offset();
         let req = FetchRequest::default()
@@ -182,8 +391,9 @@ pub async fn run_follower_fetcher(
             ]);
 
         corr_id = corr_id.wrapping_add(1);
-        let rpc_fut = send_kafka_rpc::<_, FetchResponse>(
-            &leader_addr,
+        let stream = conn.as_mut().expect("connection established above");
+        let rpc_fut = send_kafka_rpc_on_stream::<_, _, FetchResponse>(
+            stream,
             ApiKey::Fetch,
             11,
             corr_id,
@@ -237,6 +447,7 @@ pub async fn run_follower_fetcher(
                 }
             }
             Err(e) => {
+                conn = None;
                 tracing::debug!(
                     broker_id = broker.config.broker_id,
                     leader_id,

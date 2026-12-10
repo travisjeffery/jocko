@@ -32,6 +32,9 @@ pub struct BrokerConfig {
     pub sasl_mechanisms: Vec<SaslMechanism>,
     /// Static `username -> password` map for SASL PLAIN / SCRAM bootstrap.
     pub sasl_users: BTreeMap<String, String>,
+    /// Explicit outbound replication identity; never impersonate a client or super-user.
+    pub inter_broker_sasl_user: Option<String>,
+    pub inter_broker_sasl_mechanism: Option<SaslMechanism>,
     pub authorizer: AuthorizerConfig,
 
     // Topic & storage defaults
@@ -71,6 +74,8 @@ impl Default for BrokerConfig {
                 SaslMechanism::ScramSha512,
             ],
             sasl_users: BTreeMap::new(),
+            inter_broker_sasl_user: None,
+            inter_broker_sasl_mechanism: None,
             authorizer: AuthorizerConfig::default(),
             auto_create_topics_enable: true,
             default_num_partitions: 1,

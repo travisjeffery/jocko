@@ -27,6 +27,16 @@ impl GroupState {
             Self::Dead => "Dead",
         }
     }
+
+    pub fn from_kafka_str(s: &str) -> Self {
+        match s {
+            "PreparingRebalance" => Self::PreparingRebalance,
+            "CompletingRebalance" => Self::CompletingRebalance,
+            "Stable" => Self::Stable,
+            "Dead" => Self::Dead,
+            _ => Self::Empty,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +127,32 @@ pub struct GroupSummary {
     pub group_id: String,
     pub protocol_type: String,
     pub state: GroupState,
+}
+
+/// Serializable-friendly snapshot of a classic group member for Raft replication across failover.
+#[derive(Debug, Clone)]
+pub struct ClassicGroupMemberStateSnapshot {
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+    pub client_id: String,
+    pub client_host: String,
+    pub session_timeout_ms: i32,
+    pub rebalance_timeout_ms: i32,
+    pub protocols: Vec<(String, Vec<u8>)>,
+    pub assignment: Vec<u8>,
+}
+
+/// Serializable-friendly snapshot of a classic consumer group for Raft replication across failover.
+#[derive(Debug, Clone)]
+pub struct ClassicGroupStateSnapshot {
+    pub group_id: String,
+    pub protocol_type: String,
+    pub protocol_name: String,
+    pub generation_id: i32,
+    pub leader: Option<String>,
+    pub state: GroupState,
+    pub members: Vec<ClassicGroupMemberStateSnapshot>,
+    pub static_members: BTreeMap<String, String>,
 }
 
 struct ClassicGroup {
@@ -330,20 +366,85 @@ impl GroupCoordinator {
                 group.protocol_type = req.protocol_type.clone();
             }
 
-            // KIP-394: For JoinGroup v4+, empty member_id (without static instance) receives
-            // MEMBER_ID_REQUIRED with a freshly allocated member_id on first attempt.
+            // KIP-394 & KIP-345: handle empty member_id (static fast-rejoin / fencing or MEMBER_ID_REQUIRED).
             let member_id = if req.member_id.is_empty() {
                 if let Some(ref inst_id) = req.group_instance_id {
                     let generated = format!("{inst_id}-{}", Uuid::new_v4());
+                    // KIP-345: if an active static member in a Stable group rejoins with identical
+                    // protocols, replace its member_id in-place without triggering a global rebalance.
+                    let can_fast_replace = group.state == GroupState::Stable
+                        && group
+                            .static_members
+                            .get(inst_id)
+                            .and_then(|old_mid| group.members.get(old_mid))
+                            .map(|m| m.protocols == req.protocols)
+                            .unwrap_or(false);
+                    if can_fast_replace
+                        && let Some(old_mid) = group
+                            .static_members
+                            .insert(inst_id.clone(), generated.clone())
+                        && let Some(old_member) = group.members.remove(&old_mid)
+                    {
+                        if group.leader.as_deref() == Some(old_mid.as_str()) {
+                            group.leader = Some(generated.clone());
+                        }
+                        group.members.insert(
+                            generated.clone(),
+                            GroupMember {
+                                member_id: generated.clone(),
+                                group_instance_id: req.group_instance_id.clone(),
+                                client_id: req.client_id.clone(),
+                                client_host: req.client_host.clone(),
+                                session_timeout_ms: req.session_timeout_ms,
+                                rebalance_timeout_ms: req
+                                    .rebalance_timeout_ms
+                                    .max(req.session_timeout_ms),
+                                protocols: req.protocols.clone(),
+                                assignment: old_member.assignment,
+                                last_heartbeat: Instant::now(),
+                            },
+                        );
+                        let leader = group.leader.clone().unwrap_or_else(|| generated.clone());
+                        let is_leader = leader == generated;
+                        let member_views: Vec<JoinGroupMemberView> = if is_leader {
+                            group
+                                .members
+                                .values()
+                                .map(|m| JoinGroupMemberView {
+                                    member_id: m.member_id.clone(),
+                                    group_instance_id: m.group_instance_id.clone(),
+                                    metadata: m.protocol_metadata(&group.protocol_name),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        return JoinGroupOutcome {
+                            error: None,
+                            generation_id: group.generation_id,
+                            protocol_type: Some(group.protocol_type.clone()),
+                            protocol_name: Some(group.protocol_name.clone()),
+                            leader,
+                            member_id: generated,
+                            members: member_views,
+                        };
+                    }
+
                     // Static membership replacement fences any old member with same instance id.
                     if let Some(old_mid) = group
                         .static_members
                         .insert(inst_id.clone(), generated.clone())
                     {
                         group.members.remove(&old_mid);
+                        group.expected_rejoin.remove(&old_mid);
                         if let Some(old_tx) = group.join_waiters.remove(&old_mid) {
-                            let _ = old_tx
-                                .send(Self::join_err(ResponseError::FencedInstanceId, old_mid));
+                            let _ = old_tx.send(Self::join_err(
+                                ResponseError::FencedInstanceId,
+                                old_mid.clone(),
+                            ));
+                        }
+                        if let Some(old_sync) = group.sync_waiters.remove(&old_mid) {
+                            let _ = old_sync.send(Self::sync_err(ResponseError::FencedInstanceId));
                         }
                     }
                     generated
@@ -595,7 +696,9 @@ impl GroupCoordinator {
             if let Some(id) = target_mid
                 && let Some(removed) = group.members.remove(&id)
             {
-                if let Some(inst) = removed.group_instance_id {
+                if let Some(inst) = removed.group_instance_id
+                    && group.static_members.get(&inst).map(String::as_str) == Some(id.as_str())
+                {
                     group.static_members.remove(&inst);
                 }
                 group.join_waiters.remove(&id);
@@ -723,10 +826,106 @@ impl GroupCoordinator {
         self.groups.lock().len()
     }
 
-    /// Periodic background sweep to evict timed-out consumer members and complete pending rebalances.
-    pub fn expire_sessions(&self) {
+    pub fn snapshot_group(&self, group_id: &str) -> Option<ClassicGroupStateSnapshot> {
+        let map = self.groups.lock();
+        let g = map.get(group_id)?;
+        Some(ClassicGroupStateSnapshot {
+            group_id: g.group_id.clone(),
+            protocol_type: g.protocol_type.clone(),
+            protocol_name: g.protocol_name.clone(),
+            generation_id: g.generation_id,
+            leader: g.leader.clone(),
+            state: g.state,
+            members: g
+                .members
+                .values()
+                .map(|m| ClassicGroupMemberStateSnapshot {
+                    member_id: m.member_id.clone(),
+                    group_instance_id: m.group_instance_id.clone(),
+                    client_id: m.client_id.clone(),
+                    client_host: m.client_host.clone(),
+                    session_timeout_ms: m.session_timeout_ms,
+                    rebalance_timeout_ms: m.rebalance_timeout_ms,
+                    protocols: m
+                        .protocols
+                        .iter()
+                        .map(|(n, b)| (n.clone(), b.to_vec()))
+                        .collect(),
+                    assignment: m.assignment.to_vec(),
+                })
+                .collect(),
+            static_members: g
+                .static_members
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
+    }
+
+    /// Replace all in-memory classic group state from Raft snapshots (used on startup/failover).
+    pub fn replace_all(&self, snapshots: Vec<ClassicGroupStateSnapshot>) {
         let now = Instant::now();
         let mut map = self.groups.lock();
+        map.clear();
+        for snap in snapshots {
+            let mut members = BTreeMap::new();
+            for m in snap.members {
+                members.insert(
+                    m.member_id.clone(),
+                    GroupMember {
+                        member_id: m.member_id,
+                        group_instance_id: m.group_instance_id,
+                        client_id: m.client_id,
+                        client_host: m.client_host,
+                        session_timeout_ms: m.session_timeout_ms,
+                        rebalance_timeout_ms: m.rebalance_timeout_ms,
+                        protocols: m
+                            .protocols
+                            .into_iter()
+                            .map(|(n, b)| (n, Bytes::from(b)))
+                            .collect(),
+                        assignment: Bytes::from(m.assignment),
+                        last_heartbeat: now,
+                    },
+                );
+            }
+            let effective_state = if members.is_empty() {
+                GroupState::Empty
+            } else {
+                match snap.state {
+                    GroupState::Stable => GroupState::Stable,
+                    // If the previous coordinator crashed mid-rebalance, wait for members to sync/rejoin cleanly.
+                    GroupState::CompletingRebalance => GroupState::CompletingRebalance,
+                    GroupState::PreparingRebalance => GroupState::Stable,
+                    other => other,
+                }
+            };
+            map.insert(
+                snap.group_id.clone(),
+                ClassicGroup {
+                    group_id: snap.group_id,
+                    protocol_type: snap.protocol_type,
+                    protocol_name: snap.protocol_name,
+                    generation_id: snap.generation_id,
+                    leader: snap.leader,
+                    state: effective_state,
+                    members,
+                    static_members: snap.static_members.into_iter().collect(),
+                    join_waiters: HashMap::new(),
+                    sync_waiters: HashMap::new(),
+                    expected_rejoin: HashSet::new(),
+                    rebalance_deadline: None,
+                },
+            );
+        }
+    }
+
+    /// Periodic background sweep to evict timed-out consumer members and complete pending rebalances.
+    /// Returns the group IDs whose membership changed.
+    pub fn expire_sessions(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut map = self.groups.lock();
+        let mut changed = Vec::new();
         for group in map.values_mut() {
             let expired: Vec<String> = group
                 .members
@@ -742,6 +941,7 @@ impl GroupCoordinator {
                 for id in expired {
                     if let Some(m) = group.members.remove(&id)
                         && let Some(inst) = m.group_instance_id
+                        && group.static_members.get(&inst).map(String::as_str) == Some(id.as_str())
                     {
                         group.static_members.remove(&inst);
                     }
@@ -756,12 +956,15 @@ impl GroupCoordinator {
                 } else {
                     group.begin_rebalance(Duration::from_millis(25));
                 }
+                changed.push(group.group_id.clone());
             }
 
             if group.can_complete_join() {
                 group.complete_join();
+                changed.push(group.group_id.clone());
             }
         }
+        changed
     }
 
     fn join_err(error: ResponseError, member_id: String) -> JoinGroupOutcome {

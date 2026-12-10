@@ -5,12 +5,13 @@ pub mod kip848;
 pub mod transaction;
 
 pub use group::{
-    GroupCoordinator, GroupDescription, GroupMemberSnapshot, GroupState, GroupSummary,
-    JoinGroupMemberView, JoinGroupOutcome, JoinGroupRequestData, SyncGroupOutcome,
+    ClassicGroupMemberStateSnapshot, ClassicGroupStateSnapshot, GroupCoordinator, GroupDescription,
+    GroupMemberSnapshot, GroupState, GroupSummary, JoinGroupMemberView, JoinGroupOutcome,
+    JoinGroupRequestData, SyncGroupOutcome,
 };
 pub use kip848::{
-    Kip848Coordinator, Kip848GroupDesc, Kip848HeartbeatInput, Kip848HeartbeatOutput,
-    Kip848MemberDesc,
+    Kip848Coordinator, Kip848GroupDesc, Kip848GroupStateSnapshot, Kip848HeartbeatInput,
+    Kip848HeartbeatOutput, Kip848MemberDesc, Kip848MemberStateSnapshot,
 };
 pub use transaction::{
     EndTxnPlan, InitTxnResult, StagedTxnOffset, TransactionCoordinator, TransactionDescription,
@@ -227,5 +228,174 @@ mod tests {
             tx.add_partitions_to_txn("txn-1", 100, 0, &[("orders".into(), 0)], false),
             Err(ResponseError::ProducerFenced)
         );
+    }
+
+    #[test]
+    fn kip848_static_membership_rejects_unreleased_instance_and_allows_rejoin_after_leave() {
+        let coord = Kip848Coordinator::default();
+        let tid = Uuid::new_v4();
+        let mut topics = HashMap::new();
+        topics.insert("events".to_string(), (tid, 2));
+
+        let m1 = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-static".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m1.error, None);
+        assert!(m1.member_epoch > 0);
+
+        // Conflicting new member joining with member_epoch == 0 while inst-1 is active MUST get UnreleasedInstanceId.
+        let conflict = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-static".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(conflict.error, Some(ResponseError::UnreleasedInstanceId));
+
+        // Stale heartbeat from another member_id with inst-1 returns FencedInstanceId (not UnknownMemberId).
+        let fenced = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-static".into(),
+                member_id: "stale-member".into(),
+                member_epoch: 1,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                server_assignor: None,
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(fenced.error, Some(ResponseError::FencedInstanceId));
+
+        // Original member remains active; temporary leave (-2) releases inst-1 cleanly.
+        let leave = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-static".into(),
+                member_id: m1.member_id.clone(),
+                member_epoch: -2,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                server_assignor: None,
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(leave.error, None);
+        assert_eq!(leave.member_epoch, -2);
+
+        // Now a replacement member with inst-1 joins cleanly.
+        let m2 = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-static".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m2.error, None);
+        assert!(m2.member_epoch > 0);
+    }
+
+    #[tokio::test]
+    async fn classic_static_membership_fast_rejoin_and_fencing() {
+        let coord = GroupCoordinator::new(Duration::from_millis(10));
+        let j1 = coord
+            .join_group(JoinGroupRequestData {
+                group_id: "g-static".into(),
+                member_id: String::new(),
+                group_instance_id: Some("inst-a".into()),
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                protocol_type: "consumer".into(),
+                protocols: vec![("range".into(), Bytes::from_static(b"sub"))],
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 10_000,
+                require_known_member_id: true,
+            })
+            .await;
+        assert_eq!(j1.error, None);
+        assert_eq!(j1.generation_id, 1);
+
+        let s1 = coord
+            .sync_group(
+                "g-static",
+                1,
+                &j1.member_id,
+                Some("inst-a"),
+                vec![(j1.member_id.clone(), Bytes::from_static(b"part0"))],
+            )
+            .await;
+        assert_eq!(s1.error, None);
+        assert_eq!(s1.assignment, Bytes::from_static(b"part0"));
+
+        // KIP-345 fast rejoin with same instance_id and identical protocols keeps generation=1 and assignment.
+        let j2 = coord
+            .join_group(JoinGroupRequestData {
+                group_id: "g-static".into(),
+                member_id: String::new(),
+                group_instance_id: Some("inst-a".into()),
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                protocol_type: "consumer".into(),
+                protocols: vec![("range".into(), Bytes::from_static(b"sub"))],
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 10_000,
+                require_known_member_id: true,
+            })
+            .await;
+        assert_eq!(j2.error, None);
+        assert_eq!(j2.generation_id, 1);
+        assert_ne!(j2.member_id, j1.member_id);
+
+        // Old static member is immediately fenced on heartbeat.
+        assert_eq!(
+            coord.heartbeat("g-static", 1, &j1.member_id, Some("inst-a")),
+            Some(ResponseError::FencedInstanceId)
+        );
+        // New static member receives the preserved assignment without rebalancing.
+        let s2 = coord
+            .sync_group("g-static", 1, &j2.member_id, Some("inst-a"), vec![])
+            .await;
+        assert_eq!(s2.error, None);
+        assert_eq!(s2.assignment, Bytes::from_static(b"part0"));
     }
 }

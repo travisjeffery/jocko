@@ -102,10 +102,81 @@ pub struct TransactionRecord {
     pub transactional_id: String,
     pub producer_id: i64,
     pub producer_epoch: i16,
+    #[serde(default = "default_coordinator_epoch")]
+    pub coordinator_epoch: i32,
     pub txn_timeout_ms: i32,
     pub state: String,
     pub partitions: Vec<(String, i32)>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// JSON-safe staged transactional offsets: `(group_id, topic, partition, offset, leader_epoch, metadata)`.
+    #[serde(default)]
+    pub staged_offsets: Vec<(String, String, i32, i64, i32, Option<String>)>,
+    #[serde(default = "default_neg_one")]
+    pub txn_start_timestamp_ms: i64,
     pub last_update_ms: i64,
+}
+
+fn default_coordinator_epoch() -> i32 {
+    1
+}
+
+fn default_neg_one() -> i64 {
+    -1
+}
+
+/// Durable classic consumer group member record replicated via Raft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassicGroupMemberRecord {
+    pub member_id: String,
+    pub group_instance_id: Option<String>,
+    pub client_id: String,
+    pub client_host: String,
+    pub session_timeout_ms: i32,
+    pub rebalance_timeout_ms: i32,
+    pub protocols: Vec<(String, Vec<u8>)>,
+    pub assignment: Vec<u8>,
+}
+
+/// Durable classic consumer group snapshot replicated via Raft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassicGroupRecord {
+    pub group_id: String,
+    pub protocol_type: String,
+    pub protocol_name: String,
+    pub generation_id: i32,
+    pub leader: Option<String>,
+    pub state: String,
+    pub members: Vec<ClassicGroupMemberRecord>,
+    #[serde(default)]
+    pub static_members: BTreeMap<String, String>,
+}
+
+/// Durable KIP-848 consumer group member record replicated via Raft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kip848MemberRecord {
+    pub member_id: String,
+    pub instance_id: Option<String>,
+    pub rack_id: Option<String>,
+    pub member_epoch: i32,
+    pub client_id: String,
+    pub client_host: String,
+    pub rebalance_timeout_ms: i32,
+    pub subscribed_topics: Vec<String>,
+    pub current_assignment: BTreeMap<Uuid, Vec<i32>>,
+    pub target_assignment: BTreeMap<Uuid, Vec<i32>>,
+}
+
+/// Durable KIP-848 consumer group snapshot replicated via Raft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kip848GroupRecord {
+    pub group_id: String,
+    pub group_epoch: i32,
+    pub assignment_epoch: i32,
+    pub assignor_name: String,
+    pub members: Vec<Kip848MemberRecord>,
+    #[serde(default)]
+    pub static_members: BTreeMap<String, String>,
 }
 
 /// Complete replicated cluster metadata state machine.
@@ -126,6 +197,10 @@ pub struct ClusterMetadata {
     /// `group_id -> topic -> partition_id -> CommittedOffsetRecord` (JSON-safe nested map).
     pub committed_offsets: BTreeMap<String, BTreeMap<String, BTreeMap<i32, CommittedOffsetRecord>>>,
     pub transactions: BTreeMap<String, TransactionRecord>,
+    #[serde(default)]
+    pub classic_groups: BTreeMap<String, ClassicGroupRecord>,
+    #[serde(default)]
+    pub kip848_groups: BTreeMap<String, Kip848GroupRecord>,
 }
 
 impl ClusterMetadata {
@@ -347,6 +422,22 @@ impl ClusterMetadata {
                 self.transactions.remove(&transactional_id);
                 MetadataResponse::Ok
             }
+            MetadataCommand::UpsertClassicGroup(rec) => {
+                self.classic_groups.insert(rec.group_id.clone(), rec);
+                MetadataResponse::Ok
+            }
+            MetadataCommand::DeleteClassicGroup { group_id } => {
+                self.classic_groups.remove(&group_id);
+                MetadataResponse::Ok
+            }
+            MetadataCommand::UpsertKip848Group(rec) => {
+                self.kip848_groups.insert(rec.group_id.clone(), rec);
+                MetadataResponse::Ok
+            }
+            MetadataCommand::DeleteKip848Group { group_id } => {
+                self.kip848_groups.remove(&group_id);
+                MetadataResponse::Ok
+            }
         }
     }
 }
@@ -418,6 +509,14 @@ pub enum MetadataCommand {
     UpsertTransaction(TransactionRecord),
     DeleteTransaction {
         transactional_id: String,
+    },
+    UpsertClassicGroup(ClassicGroupRecord),
+    DeleteClassicGroup {
+        group_id: String,
+    },
+    UpsertKip848Group(Kip848GroupRecord),
+    DeleteKip848Group {
+        group_id: String,
     },
 }
 

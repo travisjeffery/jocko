@@ -439,3 +439,197 @@ impl SaslServerSession {
 fn unescape_scram_username(raw: &str) -> String {
     raw.replace("=2C", ",").replace("=3D", "=")
 }
+
+fn escape_scram_username(raw: &str) -> String {
+    raw.replace('=', "=3D").replace(',', "=2C")
+}
+
+/// Stateful client-side SASL handshake session (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)
+/// used for inter-broker replication and control RPCs on SASL-enabled listeners.
+pub struct SaslClientSession {
+    mechanism: SaslMechanism,
+    username: String,
+    password: String,
+    state: ClientSessionState,
+}
+
+#[derive(Debug)]
+enum ClientSessionState {
+    Init,
+    ScramAwaitingServerFirst {
+        client_nonce: String,
+        client_first_bare: String,
+    },
+    ScramAwaitingServerFinal {
+        expected_server_sig: Vec<u8>,
+    },
+    Done,
+}
+
+impl SaslClientSession {
+    pub fn new(mechanism: SaslMechanism, username: String, password: String) -> Self {
+        Self {
+            mechanism,
+            username,
+            password,
+            state: ClientSessionState::Init,
+        }
+    }
+
+    pub fn mechanism(&self) -> SaslMechanism {
+        self.mechanism
+    }
+
+    /// Generate the initial client SASL message to send in the first `SaslAuthenticate` request.
+    pub fn initial_response(&mut self) -> Result<Vec<u8>, SaslError> {
+        if !matches!(self.state, ClientSessionState::Init) {
+            return Err(SaslError::IllegalState(
+                "SASL client already initialized".into(),
+            ));
+        }
+        match self.mechanism {
+            SaslMechanism::Plain => {
+                self.state = ClientSessionState::Done;
+                let mut buf = Vec::with_capacity(2 + self.username.len() + self.password.len());
+                buf.push(0);
+                buf.extend_from_slice(self.username.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(self.password.as_bytes());
+                Ok(buf)
+            }
+            SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
+                let mut raw = [0u8; 18];
+                rand::rng().fill_bytes(&mut raw);
+                let client_nonce = BASE64.encode(raw);
+                let client_first_bare = format!(
+                    "n={},r={client_nonce}",
+                    escape_scram_username(&self.username)
+                );
+                let client_first = format!("n,,{client_first_bare}");
+                self.state = ClientSessionState::ScramAwaitingServerFirst {
+                    client_nonce,
+                    client_first_bare,
+                };
+                Ok(client_first.into_bytes())
+            }
+        }
+    }
+
+    /// Process a server challenge from `SaslAuthenticateResponse`.
+    /// Returns `Ok(Some(bytes))` if another `SaslAuthenticate` round-trip is required,
+    /// or `Ok(None)` when authentication is complete.
+    pub fn step(&mut self, server_bytes: &[u8]) -> Result<Option<Vec<u8>>, SaslError> {
+        match &self.state {
+            ClientSessionState::Done => Ok(None),
+            ClientSessionState::Init => Err(SaslError::IllegalState(
+                "initial_response not called yet".into(),
+            )),
+            ClientSessionState::ScramAwaitingServerFirst {
+                client_nonce,
+                client_first_bare,
+            } => {
+                let server_first = std::str::from_utf8(server_bytes).map_err(|_| {
+                    SaslError::AuthenticationFailed("non-UTF8 SCRAM server-first".into())
+                })?;
+                let mut combined_nonce = None;
+                let mut salt_b64 = None;
+                let mut iterations = None;
+                for attr in server_first.split(',') {
+                    if let Some(r) = attr.strip_prefix("r=") {
+                        combined_nonce = Some(r);
+                    } else if let Some(s) = attr.strip_prefix("s=") {
+                        salt_b64 = Some(s);
+                    } else if let Some(i) = attr.strip_prefix("i=") {
+                        iterations = i.parse::<u32>().ok();
+                    }
+                }
+                let combined_nonce = combined_nonce.ok_or_else(|| {
+                    SaslError::AuthenticationFailed("missing SCRAM server nonce".into())
+                })?;
+                if !combined_nonce.starts_with(client_nonce.as_str())
+                    || combined_nonce.len() == client_nonce.len()
+                {
+                    return Err(SaslError::AuthenticationFailed(
+                        "SCRAM server nonce does not extend client nonce".into(),
+                    ));
+                }
+                let salt = BASE64
+                    .decode(salt_b64.ok_or_else(|| {
+                        SaslError::AuthenticationFailed("missing SCRAM salt".into())
+                    })?)
+                    .map_err(|_| SaslError::AuthenticationFailed("invalid SCRAM salt".into()))?;
+                // Bound peer-selected work and require the Kafka SCRAM minimum.
+                let iterations = iterations
+                    .filter(|i| (4096..=65_536).contains(i))
+                    .ok_or_else(|| {
+                        SaslError::AuthenticationFailed(
+                            "SCRAM iterations outside supported range".into(),
+                        )
+                    })?;
+
+                let salted_pw: Vec<u8> = match self.mechanism {
+                    SaslMechanism::ScramSha512 => {
+                        let mut out = vec![0u8; 64];
+                        pbkdf2_hmac::<Sha512>(
+                            self.password.as_bytes(),
+                            &salt,
+                            iterations,
+                            &mut out,
+                        );
+                        out
+                    }
+                    _ => {
+                        let mut out = vec![0u8; 32];
+                        pbkdf2_hmac::<Sha256>(
+                            self.password.as_bytes(),
+                            &salt,
+                            iterations,
+                            &mut out,
+                        );
+                        out
+                    }
+                };
+                let client_key = scram_hmac(self.mechanism, &salted_pw, b"Client Key");
+                let stored_key = scram_hash(self.mechanism, &client_key);
+                let server_key = scram_hmac(self.mechanism, &salted_pw, b"Server Key");
+
+                let without_proof = format!("c=biws,r={combined_nonce}");
+                let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
+                let client_sig = scram_hmac(self.mechanism, &stored_key, auth_msg.as_bytes());
+                let proof: Vec<u8> = client_key
+                    .iter()
+                    .zip(client_sig.iter())
+                    .map(|(a, b)| a ^ b)
+                    .collect();
+                let expected_server_sig =
+                    scram_hmac(self.mechanism, &server_key, auth_msg.as_bytes());
+
+                let client_final = format!("{without_proof},p={}", BASE64.encode(proof));
+                self.state = ClientSessionState::ScramAwaitingServerFinal {
+                    expected_server_sig,
+                };
+                Ok(Some(client_final.into_bytes()))
+            }
+            ClientSessionState::ScramAwaitingServerFinal {
+                expected_server_sig,
+            } => {
+                let server_final = std::str::from_utf8(server_bytes).map_err(|_| {
+                    SaslError::AuthenticationFailed("non-UTF8 SCRAM server-final".into())
+                })?;
+                let sig_b64 = server_final.strip_prefix("v=").ok_or_else(|| {
+                    SaslError::AuthenticationFailed("missing SCRAM server signature".into())
+                })?;
+                let sig = BASE64.decode(sig_b64).map_err(|_| {
+                    SaslError::AuthenticationFailed("invalid SCRAM server signature".into())
+                })?;
+                if !bool::from(sig.ct_eq(expected_server_sig)) {
+                    return Err(SaslError::AuthenticationFailed(
+                        "SCRAM server signature mismatch".into(),
+                    ));
+                }
+                self.state = ClientSessionState::Done;
+                Ok(None)
+            }
+        }
+    }
+}

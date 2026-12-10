@@ -49,7 +49,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
-x509-parser = "0.18"
+x509-cert = { version = "0.2.5", default-features = false }
 
 # Internal workspace crates
 jocko-storage = { path = "crates/jocko-storage" }
