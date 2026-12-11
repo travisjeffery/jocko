@@ -1,0 +1,810 @@
+pub mod admin;
+pub mod groups;
+pub mod messaging;
+pub mod security;
+pub mod transactions;
+
+use crate::broker::BrokerState;
+use crate::protocol_versions::{advertised_api_versions, is_supported};
+use bytes::{Bytes, BytesMut};
+use jocko_security::{Principal, SaslMechanism, SaslServerSession, SaslStepOutput};
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::{
+    AddOffsetsToTxnRequest, AddPartitionsToTxnRequest, AlterClientQuotasRequest,
+    AlterConfigsRequest, AlterPartitionReassignmentsRequest, AlterUserScramCredentialsRequest,
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, ConsumerGroupDescribeRequest,
+    ConsumerGroupHeartbeatRequest, CreateAclsRequest, CreatePartitionsRequest, CreateTopicsRequest,
+    DeleteAclsRequest, DeleteGroupsRequest, DeleteRecordsRequest, DeleteTopicsRequest,
+    DescribeAclsRequest, DescribeClientQuotasRequest, DescribeClusterRequest,
+    DescribeConfigsRequest, DescribeGroupsRequest, DescribeLogDirsRequest,
+    DescribeProducersRequest, DescribeQuorumRequest, DescribeTopicPartitionsRequest,
+    DescribeTransactionsRequest, DescribeUserScramCredentialsRequest, ElectLeadersRequest,
+    EndTxnRequest, FetchRequest, FindCoordinatorRequest, HeartbeatRequest,
+    IncrementalAlterConfigsRequest, InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest,
+    ListGroupsRequest, ListOffsetsRequest, ListPartitionReassignmentsRequest,
+    ListTransactionsRequest, MetadataRequest, OffsetCommitRequest, OffsetDeleteRequest,
+    OffsetFetchRequest, OffsetForLeaderEpochRequest, ProduceRequest, RequestHeader, ResponseHeader,
+    SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
+    SyncGroupRequest, TxnOffsetCommitRequest, WriteTxnMarkersRequest,
+};
+use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, StrBytes};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Per-request metadata derived from connection state and `RequestHeader`.
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub client_id: String,
+    pub client_host: String,
+    pub principal: Principal,
+    pub api_version: i16,
+    pub correlation_id: i32,
+}
+
+/// Mutable per-connection security & SASL state.
+pub struct ConnectionState {
+    pub client_host: String,
+    pub principal: Principal,
+    pub authenticated: bool,
+    pub sasl_session: Option<SaslServerSession>,
+    /// True after `SaslHandshake` v0 (bare SASL frames instead of `SaslAuthenticate` RPCs).
+    pub sasl_bare_mode: bool,
+}
+
+/// Outcome of dispatching a single framed Kafka wire request.
+pub enum DispatchResult {
+    /// Send this encoded response payload (without the 4-byte length prefix).
+    Reply(Bytes),
+    /// Produce with `acks == 0` expects NO response on the wire.
+    NoReply,
+    /// Protocol or authentication error requiring the server to close the connection.
+    CloseWithReply(Bytes),
+}
+
+fn encode_response<Resp: Encodable + HeaderVersion>(
+    api_key: ApiKey,
+    api_version: i16,
+    correlation_id: i32,
+    resp: &Resp,
+) -> anyhow::Result<Bytes> {
+    let mut out = BytesMut::new();
+    // Apache Kafka rule: ApiVersions ALWAYS uses ResponseHeader v0 regardless of request version.
+    let header_version = if api_key == ApiKey::ApiVersions {
+        0
+    } else {
+        Resp::header_version(api_version)
+    };
+    let hdr = ResponseHeader::default().with_correlation_id(correlation_id);
+    hdr.encode(&mut out, header_version)?;
+    resp.encode(&mut out, api_version)?;
+    Ok(out.freeze())
+}
+
+/// Decode and dispatch a single framed Kafka request payload.
+pub async fn dispatch_request(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    raw_frame: Bytes,
+) -> anyhow::Result<DispatchResult> {
+    // Handle SASL v0 bare framing (after SaslHandshake v0).
+    if conn.sasl_bare_mode {
+        return handle_bare_sasl_frame(broker, conn, &raw_frame);
+    }
+
+    if raw_frame.len() < 8 {
+        anyhow::bail!("truncated Kafka request frame ({} bytes)", raw_frame.len());
+    }
+
+    let api_key_raw = i16::from_be_bytes([raw_frame[0], raw_frame[1]]);
+    let api_version = i16::from_be_bytes([raw_frame[2], raw_frame[3]]);
+    let api_key = ApiKey::try_from(api_key_raw)
+        .map_err(|_| anyhow::anyhow!("unknown Kafka ApiKey {api_key_raw}"))?;
+
+    // KIP-511: If client sends an unsupported ApiVersions version, respond with v0 UNSUPPORTED_VERSION + supported keys.
+    if api_key == ApiKey::ApiVersions && !is_supported(api_key, api_version) {
+        let corr_id = i32::from_be_bytes([raw_frame[4], raw_frame[5], raw_frame[6], raw_frame[7]]);
+        let resp = ApiVersionsResponse::default()
+            .with_error_code(ResponseError::UnsupportedVersion.code())
+            .with_api_keys(advertised_api_versions());
+        return Ok(DispatchResult::Reply(encode_response(
+            ApiKey::ApiVersions,
+            0,
+            corr_id,
+            &resp,
+        )?));
+    }
+
+    if !is_supported(api_key, api_version) {
+        anyhow::bail!("unsupported {:?} version {api_version}", api_key);
+    }
+
+    let req_header_ver = api_key.request_header_version(api_version);
+    let mut cursor = raw_frame;
+    let header = RequestHeader::decode(&mut cursor, req_header_ver)?;
+
+    let ctx = RequestContext {
+        client_id: header
+            .client_id
+            .as_ref()
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_default(),
+        client_host: conn.client_host.clone(),
+        principal: conn.principal.clone(),
+        api_version,
+        correlation_id: header.correlation_id,
+    };
+
+    // Enforce SASL authentication before any non-handshake RPC on SASL_* listeners.
+    if broker.config.security_protocol.requires_sasl()
+        && !conn.authenticated
+        && !matches!(
+            api_key,
+            ApiKey::ApiVersions | ApiKey::SaslHandshake | ApiKey::SaslAuthenticate
+        )
+    {
+        anyhow::bail!(
+            "unauthenticated client attempted {:?} on SASL listener",
+            api_key
+        );
+    }
+
+    let started = Instant::now();
+    let api_label = format!("{api_key:?}");
+    tracing::debug!(?api_key, api_version, corr = ctx.correlation_id, client = %ctx.client_id, "dispatch");
+
+    let res: anyhow::Result<DispatchResult> = match api_key {
+        ApiKey::ApiVersions => {
+            let req = ApiVersionsRequest::decode(&mut cursor, api_version)?;
+            let resp = messaging::handle_api_versions(&ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::SaslHandshake => {
+            let req = SaslHandshakeRequest::decode(&mut cursor, api_version)?;
+            handle_sasl_handshake(broker, conn, &ctx, req)
+        }
+        ApiKey::SaslAuthenticate => {
+            let req = SaslAuthenticateRequest::decode(&mut cursor, api_version)?;
+            handle_sasl_authenticate(broker, conn, &ctx, req)
+        }
+        ApiKey::Metadata => {
+            let req = MetadataRequest::decode(&mut cursor, api_version)?;
+            let resp = messaging::handle_metadata(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::Produce => {
+            let req = ProduceRequest::decode(&mut cursor, api_version)?;
+            let acks = req.acks;
+            let resp = messaging::handle_produce(broker, &ctx, req).await;
+            if acks == 0 {
+                Ok(DispatchResult::NoReply)
+            } else {
+                Ok(DispatchResult::Reply(encode_response(
+                    api_key,
+                    api_version,
+                    ctx.correlation_id,
+                    &resp,
+                )?))
+            }
+        }
+        ApiKey::Fetch => {
+            let req = FetchRequest::decode(&mut cursor, api_version)?;
+            let resp = messaging::handle_fetch(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ListOffsets => {
+            let req = ListOffsetsRequest::decode(&mut cursor, api_version)?;
+            let resp = messaging::handle_list_offsets(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::OffsetForLeaderEpoch => {
+            let req = OffsetForLeaderEpochRequest::decode(&mut cursor, api_version)?;
+            let resp = messaging::handle_offset_for_leader_epoch(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::FindCoordinator => {
+            let req = FindCoordinatorRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_find_coordinator(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::JoinGroup => {
+            let req = JoinGroupRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_join_group(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::SyncGroup => {
+            let req = SyncGroupRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_sync_group(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::Heartbeat => {
+            let req = HeartbeatRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_heartbeat(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::LeaveGroup => {
+            let req = LeaveGroupRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_leave_group(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::OffsetCommit => {
+            let req = OffsetCommitRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_offset_commit(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::OffsetFetch => {
+            let req = OffsetFetchRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_offset_fetch(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeGroups => {
+            let req = DescribeGroupsRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_describe_groups(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ListGroups => {
+            let req = ListGroupsRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_list_groups(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DeleteGroups => {
+            let req = DeleteGroupsRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_delete_groups(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::OffsetDelete => {
+            let req = OffsetDeleteRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_offset_delete(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ConsumerGroupHeartbeat => {
+            let req = ConsumerGroupHeartbeatRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_consumer_group_heartbeat(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ConsumerGroupDescribe => {
+            let req = ConsumerGroupDescribeRequest::decode(&mut cursor, api_version)?;
+            let resp = groups::handle_consumer_group_describe(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::InitProducerId => {
+            let req = InitProducerIdRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_init_producer_id(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::AddPartitionsToTxn => {
+            let req = AddPartitionsToTxnRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_add_partitions_to_txn(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::AddOffsetsToTxn => {
+            let req = AddOffsetsToTxnRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_add_offsets_to_txn(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::TxnOffsetCommit => {
+            let req = TxnOffsetCommitRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_txn_offset_commit(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::EndTxn => {
+            let req = EndTxnRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_end_txn(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::WriteTxnMarkers => {
+            let req = WriteTxnMarkersRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_write_txn_markers(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeProducers => {
+            let req = DescribeProducersRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_describe_producers(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeTransactions => {
+            let req = DescribeTransactionsRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_describe_transactions(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ListTransactions => {
+            let req = ListTransactionsRequest::decode(&mut cursor, api_version)?;
+            let resp = transactions::handle_list_transactions(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::CreateTopics => {
+            let req = CreateTopicsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_create_topics(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DeleteTopics => {
+            let req = DeleteTopicsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_delete_topics(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::CreatePartitions => {
+            let req = CreatePartitionsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_create_partitions(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DeleteRecords => {
+            let req = DeleteRecordsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_delete_records(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeConfigs => {
+            let req = DescribeConfigsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_describe_configs(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::AlterConfigs => {
+            let req = AlterConfigsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_alter_configs(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::IncrementalAlterConfigs => {
+            let req = IncrementalAlterConfigsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_incremental_alter_configs(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeCluster => {
+            let req = DescribeClusterRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_describe_cluster(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeLogDirs => {
+            let req = DescribeLogDirsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_describe_log_dirs(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeQuorum => {
+            let req = DescribeQuorumRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_describe_quorum(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeTopicPartitions => {
+            let req = DescribeTopicPartitionsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_describe_topic_partitions(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ElectLeaders => {
+            let req = ElectLeadersRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_elect_leaders(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::AlterPartitionReassignments => {
+            let req = AlterPartitionReassignmentsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_alter_partition_reassignments(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::ListPartitionReassignments => {
+            let req = ListPartitionReassignmentsRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_list_partition_reassignments(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeClientQuotas => {
+            let req = DescribeClientQuotasRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_describe_client_quotas(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::AlterClientQuotas => {
+            let req = AlterClientQuotasRequest::decode(&mut cursor, api_version)?;
+            let resp = admin::handle_alter_client_quotas(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::CreateAcls => {
+            let req = CreateAclsRequest::decode(&mut cursor, api_version)?;
+            let resp = security::handle_create_acls(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeAcls => {
+            let req = DescribeAclsRequest::decode(&mut cursor, api_version)?;
+            let resp = security::handle_describe_acls(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DeleteAcls => {
+            let req = DeleteAclsRequest::decode(&mut cursor, api_version)?;
+            let resp = security::handle_delete_acls(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::DescribeUserScramCredentials => {
+            let req = DescribeUserScramCredentialsRequest::decode(&mut cursor, api_version)?;
+            let resp = security::handle_describe_user_scram_credentials(broker, &ctx, req);
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        ApiKey::AlterUserScramCredentials => {
+            let req = AlterUserScramCredentialsRequest::decode(&mut cursor, api_version)?;
+            let resp = security::handle_alter_user_scram_credentials(broker, &ctx, req).await;
+            Ok(DispatchResult::Reply(encode_response(
+                api_key,
+                api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        other => anyhow::bail!("unimplemented Kafka ApiKey {:?}", other),
+    };
+
+    let status = if res.is_ok() { "ok" } else { "err" };
+    broker
+        .metrics
+        .requests_total
+        .with_label_values(&[&api_label, status])
+        .inc();
+    broker
+        .metrics
+        .request_duration_seconds
+        .with_label_values(&[&api_label])
+        .observe(started.elapsed().as_secs_f64());
+
+    res
+}
+
+fn handle_sasl_handshake(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    ctx: &RequestContext,
+    req: SaslHandshakeRequest,
+) -> anyhow::Result<DispatchResult> {
+    let enabled: Vec<StrBytes> = broker
+        .config
+        .sasl_mechanisms
+        .iter()
+        .map(|m| StrBytes::from_static_str(m.as_str()))
+        .collect();
+
+    let requested = SaslMechanism::parse(req.mechanism.as_str());
+    match requested {
+        Ok(mech) if broker.config.sasl_mechanisms.contains(&mech) => {
+            conn.sasl_session = Some(SaslServerSession::new(mech));
+            conn.sasl_bare_mode = ctx.api_version == 0;
+            let resp = SaslHandshakeResponse::default()
+                .with_error_code(0)
+                .with_mechanisms(enabled);
+            Ok(DispatchResult::Reply(encode_response(
+                ApiKey::SaslHandshake,
+                ctx.api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        _ => {
+            let resp = SaslHandshakeResponse::default()
+                .with_error_code(ResponseError::UnsupportedSaslMechanism.code())
+                .with_mechanisms(enabled);
+            Ok(DispatchResult::CloseWithReply(encode_response(
+                ApiKey::SaslHandshake,
+                ctx.api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+    }
+}
+
+fn handle_sasl_authenticate(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    ctx: &RequestContext,
+    req: SaslAuthenticateRequest,
+) -> anyhow::Result<DispatchResult> {
+    let Some(session) = conn.sasl_session.as_mut() else {
+        let resp = SaslAuthenticateResponse::default()
+            .with_error_code(ResponseError::IllegalSaslState.code())
+            .with_error_message(Some(StrBytes::from_static_str(
+                "SaslAuthenticate received before SaslHandshake",
+            )));
+        return Ok(DispatchResult::CloseWithReply(encode_response(
+            ApiKey::SaslAuthenticate,
+            ctx.api_version,
+            ctx.correlation_id,
+            &resp,
+        )?));
+    };
+
+    let creds = broker.credential_lookup();
+    match session.step(&req.auth_bytes, &creds) {
+        Ok(SaslStepOutput::Continue(challenge)) => {
+            let resp = SaslAuthenticateResponse::default()
+                .with_error_code(0)
+                .with_auth_bytes(Bytes::from(challenge))
+                .with_session_lifetime_ms(0);
+            Ok(DispatchResult::Reply(encode_response(
+                ApiKey::SaslAuthenticate,
+                ctx.api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        Ok(SaslStepOutput::Complete {
+            principal,
+            final_response,
+        }) => {
+            conn.principal = principal;
+            conn.authenticated = true;
+            conn.sasl_session = None;
+            let resp = SaslAuthenticateResponse::default()
+                .with_error_code(0)
+                .with_auth_bytes(Bytes::from(final_response))
+                .with_session_lifetime_ms(0);
+            Ok(DispatchResult::Reply(encode_response(
+                ApiKey::SaslAuthenticate,
+                ctx.api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+        Err(e) => {
+            let resp = SaslAuthenticateResponse::default()
+                .with_error_code(ResponseError::SaslAuthenticationFailed.code())
+                .with_error_message(Some(StrBytes::from_string(e.to_string())));
+            Ok(DispatchResult::CloseWithReply(encode_response(
+                ApiKey::SaslAuthenticate,
+                ctx.api_version,
+                ctx.correlation_id,
+                &resp,
+            )?))
+        }
+    }
+}
+
+fn handle_bare_sasl_frame(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    raw: &[u8],
+) -> anyhow::Result<DispatchResult> {
+    let Some(session) = conn.sasl_session.as_mut() else {
+        anyhow::bail!("bare SASL frame received without active SASL session");
+    };
+    let creds = broker.credential_lookup();
+    match session.step(raw, &creds) {
+        Ok(SaslStepOutput::Continue(challenge)) => {
+            Ok(DispatchResult::Reply(Bytes::from(challenge)))
+        }
+        Ok(SaslStepOutput::Complete {
+            principal,
+            final_response,
+        }) => {
+            conn.principal = principal;
+            conn.authenticated = true;
+            conn.sasl_session = None;
+            conn.sasl_bare_mode = false;
+            Ok(DispatchResult::Reply(Bytes::from(final_response)))
+        }
+        Err(e) => anyhow::bail!("SASL authentication failed: {e}"),
+    }
+}

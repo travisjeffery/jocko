@@ -1,0 +1,17 @@
+[package]
+name = "jocko-coordinator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Consumer group (Classic & KIP-848) and transaction coordinators for Jocko"
+
+[dependencies]
+bytes.workspace = true
+kafka-protocol.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

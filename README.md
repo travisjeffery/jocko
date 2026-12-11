@@ -1,101 +1,111 @@
 # Jocko
 
-![ci](https://github.com/travisjeffery/jocko/actions/workflows/go.yml/badge.svg?branch=master&event=push)
-[![gitter](https://badges.gitter.im/travisjeffery/jocko.svg)](https://gitter.im/travisjeffery/jocko?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
-[![codecov](https://codecov.io/gh/travisjeffery/jocko/branch/master/graph/badge.svg)](https://codecov.io/gh/travisjeffery/jocko)
+[![CI](https://github.com/travisjeffery/jocko/actions/workflows/ci.yml/badge.svg)](https://github.com/travisjeffery/jocko/actions/workflows/ci.yml)
 
-Kafka/distributed commit log service in Go.
+Kafka-compatible distributed commit log broker in Rust — single binary, zero ZooKeeper.
 
-## Goals of this project:
+## Goals
 
-- Implement Kafka in Go
-- Protocol compatible with Kafka so Kafka clients and services work with Jocko
-- Make operating simpler
-- Distribute a single binary
-- Use Serf for discovery, Raft for consensus (and remove the need to run ZooKeeper)
-- Smarter configuration settings
-    - Able to use percentages of disk space for retention policies rather than only bytes and time kept
-    - Handling size configs when you change the number of partitions or add topics
-- Learn a lot and have fun
+- Implement a Kafka-compatible broker in Rust
+- Wire-protocol compatible with Apache Kafka so standard Kafka clients (`librdkafka`, `rskafka`, `franz-go`, `kafka-clients`, `kcat`, etc.) work out of the box
+- Distribute a single standalone binary with no JVM and no ZooKeeper
+- Embedded Raft consensus (`openraft`) for cluster metadata and automatic leader failover
+- Smarter operational defaults, including disk-percentage retention (`retention.disk.percent`) alongside time and byte retention
+- Clean, modular workspace architecture that is easy to read, test, and extend
 
-## TODO
+## Feature Highlights
 
-- [x] Producing
-- [x] Fetching
-- [x] Partition consensus and distribution
-- [ ] Protocol
-    - [x] Produce
-    - [x] Fetch
-    - [x] Metadata
-    - [x] Create Topics
-    - [x] Delete Topics
-    - [ ] Consumer group [current task]
-- [x] Discovery
-- [ ] API versioning [more API versions to implement]
-- [ ] Replication [first draft done - testing heavily now]
+- **51 Apache Kafka wire-protocol APIs** (`Produce`, `Fetch`, `ListOffsets`, `Metadata`, `OffsetForLeaderEpoch`, `ApiVersions`, Classic & KIP-848 Consumer Groups, EOS Transactions, Topic/Partition/Config/Quota/Reassignment Admin, SASL, ACLs, SCRAM, Quorum & Cluster introspection)
+- **Durable commit log engine**: RecordBatch v2 (plus v0/v1 upconversion), CRC32C checks, zero-decompression passthrough, `none`/`gzip`/`snappy`/`lz4`/`zstd`, sparse `.index`/`.timeindex`, crash recovery, `retention.ms`, `retention.bytes`, `retention.disk.percent`, and key-based log compaction
+- **Replication & failover**: Embedded Raft controller with KIP-590 request forwarding, dynamic node join (`--join`), leader/follower log replication, ISR tracking, `acks=0/1/all`, `min.insync.replicas`, and automatic leader failover
+- **Consumer groups**: Classic protocol (with static membership KIP-345 & KIP-394) and KIP-848 server-side cooperative rebalancing (`uniform` & `range` assignors), with Raft-persisted offsets
+- **Exactly-once semantics (EOS)**: Idempotent producer sequence deduplication, epoch fencing, multi-partition transactions, `TxnOffsetCommit`, `COMMIT`/`ABORT` control batches, and `read_committed` isolation
+- **Security**: TLS/mTLS (`rustls`), SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), dynamic Raft-replicated SCRAM credentials, `StandardAuthorizer`-compatible ACLs, and per-user/client-id throughput quotas
+- **Observability & CLI**: Built-in Prometheus `/metrics`, `/healthz`, `/readyz`, structured logs, and admin/produce/consume CLI in the same binary
 
-## Hiatus Writing Book
+See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)** and **[Configuration & Operations Guide](docs/configuration.md)**.
 
-I’m writing a book for PragProg called Building Distributed Services with Go. [You can sign up on this mailing list and get updated when the book’s available.](http://eepurl.com/dC5-l1) It walks you through building a distributed commit log from scratch. I hope it will help Jocko contributors and people who want to work on distributed services.
+## Architecture & Workspace Layout
+
+```text
+├── Cargo.toml
+├── config.example.toml         annotated TOML broker config
+├── docs/
+│   ├── compatibility.md        Kafka wire-protocol & feature parity matrix
+│   └── configuration.md        build, CLI, config, clustering & security guide
+├── _examples/
+│   ├── cluster/                local & Docker Compose 3-node cluster guide
+│   └── clients/                Kafka client usage examples
+└── crates/
+    ├── jocko-storage/          commit log segments, indexes, compression, retention, compaction
+    ├── jocko-raft/             embedded OpenRaft controller & replicated cluster metadata
+    ├── jocko-security/         TLS/mTLS, SASL PLAIN/SCRAM, StandardAuthorizer ACLs
+    ├── jocko-coordinator/      classic & KIP-848 consumer group + transaction coordinators
+    ├── jocko-broker/           Kafka wire-protocol server, 51 API handlers, replication, quotas, metrics
+    └── jocko/                  single-binary CLI (broker, topic, produce, consume, group, config, acl, cluster)
+```
+
+## Quick Start
+
+### Build from Source
+
+```bash
+git clone https://github.com/travisjeffery/jocko.git
+cd jocko
+cargo build --release -p jocko
+```
+
+### Run a Single Broker
+
+```bash
+./target/release/jocko broker --id 1 --data-dir /tmp/jocko --bootstrap
+```
+
+In another terminal:
+
+```bash
+./target/release/jocko topic create --topic events --partitions 3
+./target/release/jocko produce --topic events --key k1 --value "hello from jocko"
+./target/release/jocko consume --topic events --from-beginning --max-messages 1
+```
+
+### Run a 3-Node Cluster with Docker Compose
+
+```bash
+docker compose up --build
+```
+
+Or build the standalone container image:
+
+```bash
+docker build -t travisjeffery/jocko:latest .
+```
+
+## Testing
+
+```bash
+# Unit tests, 3-node Raft replication/failover tests, protocol parity tests,
+# CLI end-to-end tests, and real librdkafka + rskafka client compatibility tests
+cargo test --workspace
+```
+
+See [docs/configuration.md](docs/configuration.md#prerequisites) for the system packages needed to compile the `rdkafka` compatibility test harness.
 
 ## Reading
 
-- [How Jocko's built-in service discovery and consensus works](https://medium.com/the-hoard/building-a-kafka-that-doesnt-depend-on-zookeeper-2c4701b6e961#.uamxtq1yz)
-- [How Jocko's (and Kafka's) storage internals work](https://medium.com/the-hoard/how-kafkas-storage-internals-work-3a29b02e026#.qfbssm978)
-
-## Project Layout
-
-```
-├── broker        broker subsystem
-├── cmd           commands
-│   └── jocko     command to run a Jocko broker and manage topics
-├── commitlog     low-level commit log implementation
-├── examples      examples running/using Jocko
-│   ├── cluster   example booting up a 3-broker Jocko cluster
-│   └── sarama    example producing/consuming with Sarama
-├── protocol      golang implementation of Kafka's protocol
-├── prometheus    wrapper around Prometheus' client lib to handle metrics
-├── server        API subsystem
-└── testutil      test utils
-    └── mock      mocks of the various subsystems
-```
-
-## Building
-
-### Local
-
-1. Clone Jocko
-
-    ```
-    $ go get github.com/travisjeffery/jocko
-    ```
-
-1. Build Jocko
-
-    ```
-    $ cd $GOPATH/src/github.com/travisjeffery/jocko
-    $ make build
-    ```
-
-    (If you see an error about `dep` not being found, ensure that
-    `$GOPATH/bin` is in your `PATH`)
-
-### Docker
-
-`docker build -t travisjeffery/jocko:latest .`
+- [Building Distributed Services with Go](https://pragprog.com/titles/tjgo/distributed-services-with-go/) — original PragProg book inspired by building Jocko
+- [How Jocko's built-in service discovery and consensus works](https://medium.com/the-hoard/building-a-kafka-that-doesnt-depend-on-zookeeper-2c4701b6e961)
+- [How Jocko's (and Kafka's) storage internals work](https://medium.com/the-hoard/how-kafkas-storage-internals-work-3a29b02e026)
 
 ## Contributing
 
-See [CONTRIBUTING](CONTRIBUTING.md) for details on submitting patches and the contribution workflow.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, linting, testing, and pull request guidelines.
 
 ## License
 
-Jocko is under the MIT license, see the [LICENSE](LICENSE) file for details.
+Jocko is under the MIT license, see [LICENSE](LICENSE) for details.
 
 ---
 
-- [travisjeffery.com](http://travisjeffery.com)
+- [travisjeffery.com](https://travisjeffery.com)
 - GitHub [@travisjeffery](https://github.com/travisjeffery)
-- Twitter [@travisjeffery](https://twitter.com/travisjeffery)
-
-- Medium [@travisjeffery](https://medium.com/@travisjeffery)

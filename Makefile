@@ -1,35 +1,32 @@
-BUILD_PATH := cmd/jocko/jocko
-DOCKER_TAG := latest
+DOCKER_TAG ?= latest
 
-all: test
+all: fmt-check lint test build
 
-deps:
-	@which dep 2>/dev/null || go get -u github.com/golang/dep/cmd/dep
-	@dep ensure -v
-
-vet:
-	@go list ./... | grep -v vendor | xargs go vet
-
-build: deps
-	@go build -o $(BUILD_PATH) cmd/jocko/main.go
+build:
+	cargo build -p jocko
 
 release:
-	@which goreleaser 2>/dev/null || go get -u github.com/goreleaser/goreleaser
-	@goreleaser
+	cargo build --release -p jocko
 
-clean:
-	@rm -rf dist
-
-build-docker:
-	@docker build -t travisjeffery/jocko:$(DOCKER_TAG) .
-
-generate:
-	@go generate
+run:
+	cargo run -p jocko -- broker --bootstrap
 
 test:
-	@go test -v ./...
+	cargo test --workspace
 
-test-race:
-	@go test -v -race -p=1 ./...
+lint:
+	cargo clippy --workspace --all-targets -- -D warnings
 
-.PHONY: test-race test build-docker clean release build deps vet all
+fmt:
+	cargo fmt --all
+
+fmt-check:
+	cargo fmt --all -- --check
+
+clean:
+	cargo clean
+
+build-docker:
+	docker build -t travisjeffery/jocko:$(DOCKER_TAG) .
+
+.PHONY: all build release run test lint fmt fmt-check clean build-docker

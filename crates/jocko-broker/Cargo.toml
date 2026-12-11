@@ -1,0 +1,36 @@
+[package]
+name = "jocko-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Kafka wire-protocol broker, replication engine, and admin server for Jocko"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+jocko-coordinator.workspace = true
+jocko-raft.workspace = true
+jocko-security.workspace = true
+jocko-storage.workspace = true
+kafka-protocol.workspace = true
+parking_lot.workspace = true
+prometheus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+indexmap.workspace = true
+rcgen.workspace = true
+rdkafka.workspace = true
+rskafka.workspace = true
+rustls-pemfile.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true

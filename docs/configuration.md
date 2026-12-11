@@ -1,0 +1,201 @@
+# Building, Running, and Configuring Jocko
+
+## Building from Source
+
+### Prerequisites
+- Rust toolchain **1.88+** (Edition 2024)
+- Running the full `cargo test --workspace` suite also compiles `rdkafka`/`librdkafka` for Kafka client compatibility tests, which requires:
+  - Debian/Ubuntu: `cmake pkg-config libssl-dev libsasl2-dev libzstd-dev liblz4-dev`
+  - Arch Linux: `cmake pkgconf openssl cyrus-sasl zstd lz4`
+  - macOS: `brew install cmake pkg-config openssl zstd lz4`
+- Building the `jocko` broker binary itself (`cargo build --release -p jocko`) requires only a C compiler and produces a standalone binary with no external OpenSSL or SASL runtime dependencies.
+
+### Build Commands
+
+```bash
+# Release binary at target/release/jocko
+cargo build --release -p jocko
+
+# Run full workspace unit, cluster, and Kafka client compatibility test suite
+cargo test --workspace
+
+# Format & lint
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Quick Start (Single Broker)
+
+Start a single-node Jocko broker:
+
+```bash
+jocko broker --id 1 --data-dir /tmp/jocko --bootstrap
+```
+
+By default it listens on:
+- `0.0.0.0:9092` — Kafka wire protocol
+- `127.0.0.1:9093` — Embedded Raft controller RPC
+- `0.0.0.0:9095` — HTTP Prometheus `/metrics`, `/healthz`, `/readyz`
+
+Use the built-in CLI (or any Kafka client) to create a topic, produce, and consume:
+
+```bash
+jocko topic create --topic events --partitions 3 --replication-factor 1
+jocko produce --topic events --key user-1 --value "hello jocko"
+jocko consume --topic events --from-beginning --max-messages 1
+jocko cluster describe
+jocko cluster quorum
+```
+
+## Multi-Broker Cluster (3 Nodes, No ZooKeeper)
+
+Start node 1 as the bootstrap Raft node, then join nodes 2 and 3 via `--join`:
+
+```bash
+# Node 1 (bootstrap)
+jocko broker \
+  --id 1 \
+  --data-dir /tmp/jocko-1 \
+  --broker-addr 127.0.0.1:9092 \
+  --raft-addr 127.0.0.1:9093 \
+  --metrics-addr 127.0.0.1:9095 \
+  --bootstrap
+
+# Node 2
+jocko broker \
+  --id 2 \
+  --data-dir /tmp/jocko-2 \
+  --broker-addr 127.0.0.1:9192 \
+  --raft-addr 127.0.0.1:9193 \
+  --metrics-addr 127.0.0.1:9195 \
+  --join 127.0.0.1:9093
+
+# Node 3
+jocko broker \
+  --id 3 \
+  --data-dir /tmp/jocko-3 \
+  --broker-addr 127.0.0.1:9292 \
+  --raft-addr 127.0.0.1:9293 \
+  --metrics-addr 127.0.0.1:9295 \
+  --join 127.0.0.1:9093
+```
+
+Create a replicated topic and verify leadership/ISR:
+
+```bash
+jocko topic create --broker-addr 127.0.0.1:9092 --topic orders --partitions 3 --replication-factor 3
+jocko topic describe --broker-addr 127.0.0.1:9092 --topic orders
+```
+
+For Docker Compose, see [`docker-compose.yml`](../docker-compose.yml) and [`_examples/cluster/README.md`](../_examples/cluster/README.md).
+
+## Configuration
+
+Jocko can be configured via a TOML file (`--config path/to/jocko.toml`), environment variables, and CLI flags. Precedence is: **CLI flags > environment variables > TOML file > built-in defaults**.
+
+See [`config.example.toml`](../config.example.toml) for a complete, documented configuration file.
+
+### Broker Flags & Environment Variables
+
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--config <PATH>` | `JOCKO_CONFIG` | — | Path to TOML configuration file |
+| `--id <INT>` | `JOCKO_BROKER_ID` | `1` | Unique positive broker ID |
+| `--broker-addr <ADDR>` | `JOCKO_BROKER_ADDR` | `0.0.0.0:9092` | Kafka wire-protocol bind address |
+| `--advertised-addr <ADDR>` | `JOCKO_ADVERTISED_ADDR` | resolved `broker_addr` | Address advertised to Kafka clients |
+| `--raft-addr <ADDR>` | `JOCKO_RAFT_ADDR` | `127.0.0.1:9093` | Embedded Raft RPC bind address |
+| `--advertised-raft-addr <ADDR>` | `JOCKO_ADVERTISED_RAFT_ADDR` | resolved `raft_addr` | Raft address advertised to peers |
+| `--metrics-addr <ADDR>` | `JOCKO_METRICS_ADDR` | `0.0.0.0:9095` | HTTP metrics/health bind address (empty disables) |
+| `--data-dir <DIR>` | `JOCKO_DATA_DIR` | `/tmp/jocko` | Directory for commit logs and Raft state |
+| `--rack <STRING>` | `JOCKO_RACK` | — | Optional rack label for rack-aware replica placement |
+| `--cluster-id <STRING>` | `JOCKO_CLUSTER_ID` | auto UUID | Explicit cluster identifier |
+| `--bootstrap` | — | `true` (unless `--join` is set) | Bootstrap a fresh Raft quorum |
+| `--join <ADDR>` | — | `[]` | Peer Raft address to join (repeatable) |
+| `--voter <ID=ADDR>` | — | `{}` | Static initial Raft voters (repeatable) |
+| `--security-protocol <PROTO>` | `JOCKO_SECURITY_PROTOCOL` | `PLAINTEXT` | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL` |
+| `--tls-cert <PATH>` | — | — | Server certificate PEM path |
+| `--tls-key <PATH>` | — | — | Server private key PEM path |
+| `--tls-client-ca <PATH>` | — | — | Client CA PEM path for mTLS |
+| `--tls-require-client-auth` | — | `false` | Require verified client certs when CA is set |
+| `--sasl-user <USER:PASS>` | — | `[]` | Static SASL bootstrap credential (repeatable) |
+| `--enable-acls` | — | `false` | Enforce Kafka ACLs |
+| `--super-user <PRINCIPAL>` | — | `[]` | Super user bypassing ACLs, e.g. `User:admin` (repeatable) |
+| `--default-partitions <INT>` | — | `1` | Default partitions for auto-created topics |
+| `--default-replication-factor <INT>` | — | `1` | Default RF for auto-created topics |
+| `--no-auto-create-topics` | — | `false` | Disable topic auto-creation on `Metadata` |
+| `--retention-disk-percent <FLOAT>` | — | disabled | Smart disk-usage retention limit (`1..=99`) |
+| `--log-level <LEVEL>` | `JOCKO_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error` |
+| `--log-format <FMT>` | `JOCKO_LOG_FORMAT` | `text` | `text` or `json` |
+
+### Smart Disk-Percentage Retention
+
+In addition to standard Kafka `retention.ms` and `retention.bytes`, Jocko supports `retention.disk.percent` (both globally via `--retention-disk-percent` / `default_log_config.retention_disk_percent` and per-topic via Kafka topic configs):
+
+```bash
+jocko topic create \
+  --topic clickstream \
+  --partitions 6 \
+  --config retention.disk.percent=80
+```
+
+During periodic log maintenance, Jocko checks filesystem utilization on `--data-dir` via `statvfs` and prunes the oldest closed segments whenever disk usage exceeds the configured threshold.
+
+### Topic Configurations Supported
+
+Per-topic overrides via `CreateTopics`, `AlterConfigs`, `IncrementalAlterConfigs`, or `jocko config alter`:
+
+- `cleanup.policy`: `delete`, `compact`, `compact,delete`
+- `compression.type`: `producer`, `uncompressed`, `gzip`, `snappy`, `lz4`, `zstd`
+- `message.timestamp.type`: `CreateTime`, `LogAppendTime`
+- `segment.bytes`, `segment.ms`, `index.interval.bytes`
+- `retention.bytes`, `retention.ms`, `retention.disk.percent`
+- `max.message.bytes`
+- `delete.retention.ms`, `min.compaction.lag.ms`
+- `min.insync.replicas`, `unclean.leader.election.enable`
+- `flush.messages`, `flush.ms`
+
+## Security Setup Examples
+
+### SASL_SSL with SCRAM-SHA-256 and ACLs
+
+```bash
+jocko broker \
+  --id 1 \
+  --data-dir /var/lib/jocko \
+  --bootstrap \
+  --security-protocol SASL_SSL \
+  --tls-cert /etc/jocko/server.crt \
+  --tls-key /etc/jocko/server.key \
+  --sasl-user admin:supersecret \
+  --enable-acls \
+  --super-user User:admin
+```
+
+Dynamic SCRAM users can also be provisioned at runtime using Kafka's `AlterUserScramCredentials` API (replicated across all brokers via Raft).
+
+## CLI Subcommands Reference
+
+| Command | Examples |
+|---|---|
+| `jocko broker` | Run a broker node (`--config`, `--bootstrap`, `--join`, security flags) |
+| `jocko topic` | `create`, `list`, `describe`, `delete`, `alter-partitions` |
+| `jocko produce` | Produce `--value` or stdin lines with `--key`, `--partition`, `--compression` |
+| `jocko consume` | Consume from `--from-beginning` or `--offset`, with optional `--max-messages` |
+| `jocko group` | `list`, `describe`, `offsets`, `delete` |
+| `jocko config` | `describe`, `alter` (`--set k=v`, `--delete k`) for topics or brokers |
+| `jocko acl` | `create`, `list`, `delete` |
+| `jocko cluster` | `describe`, `quorum` |
+
+## Observability & Prometheus Metrics
+
+When `--metrics-addr` is enabled (default `0.0.0.0:9095`):
+
+- `GET /healthz` and `GET /readyz`: JSON broker health summary (`status`, `broker_id`, `cluster_id`, `controller_id`, `raft_term`, `topics`, `live_brokers`).
+- `GET /metrics`: Prometheus text exposition format including:
+  - `jocko_requests_total{api,status}`
+  - `jocko_request_duration_seconds{api}`
+  - `jocko_produce_records_total`, `jocko_produce_bytes_total`, `jocko_fetch_bytes_total`
+  - `jocko_active_connections`
+  - `jocko_topics_count`, `jocko_partitions_count`, `jocko_under_replicated_partitions`
+  - `jocko_consumer_groups_count`, `jocko_active_transactions_count`
+  - `jocko_raft_term`, `jocko_raft_is_leader`

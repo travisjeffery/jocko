@@ -1,34 +1,32 @@
 # Contributing to Jocko
 
-Here's the [ROADMAP](https://github.com/travisjeffery/jocko/issues/1) where you'll find what could be worked on. The current goal is feature parity with Kafka 0.10.x.
+Contributions are welcome! Jocko targets wire-protocol and operational feature parity with open-source Apache Kafka in a clean, single-binary Rust implementation.
 
-When creating a pull-request you should:
+## Development Setup
 
-- **Open an issue first**: 
-    - Confirm that the change will be accepted
-    - Describe in bullet points what your change does and why it's useful
-    - Link the equivalent code from the [Kafka repo](https://github.com/apache/kafka) or [docs](https://kafka.apache.org/documentation).
-- **Fork and clone the repo**:
-    ```
-    git clone git@github.com:your-username/jocko.git
-    ```
+1. Install Rust **1.88+** with `rustfmt` and `clippy`.
+2. Install native libraries used by the `rdkafka` compatibility test suite (e.g., on Ubuntu/Debian: `cmake pkg-config libssl-dev libsasl2-dev libzstd-dev liblz4-dev`).
+3. Fork and clone the repository:
+   ```bash
+   git clone git@github.com:your-username/jocko.git
+   cd jocko
+   ```
 
-- **Get the deps**:
-    ```
-    dep ensure
-    ``` 
-    (If you don't have dep, run: `go get -u github.com/golang/dep/cmd/dep`)
+## Workflow
 
-- **Check the tests pass**:
-    ```
-    go test ./...
-    ```
+Before opening a pull request:
 
-- **Make your change**
-- **Write tests and check they pass**
-- **Lint your code**: Use `gofmt`, `golint`, and `govet` to clean up your code
-- **Start your commit message with a verb**: your commit message must start a lowercase verb such as: "add", "fix", "refactor", "remove"
-- **Reference the issue**: Reference your issue N by including "closes #N" in the commit message
+1. **Open an issue first** for substantial features or protocol changes, linking the relevant [Apache Kafka documentation](https://kafka.apache.org/documentation/) or KIP.
+2. **Add tests** covering unit behavior and, where applicable, Kafka client compatibility in `crates/jocko-broker/tests/`.
+3. **Format and lint** with zero warnings:
+   ```bash
+   cargo fmt --all
+   cargo clippy --workspace --all-targets -- -D warnings
+   ```
+4. **Run the full test suite**:
+   ```bash
+   cargo test --workspace
+   ```
+5. **Update documentation** (`docs/compatibility.md` and `docs/configuration.md`) if you add or change a Kafka API version, config option, or CLI command.
 
-
-Thanks!
+Thanks for contributing!

@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jocko-storage",
+    "crates/jocko-raft",
+    "crates/jocko-security",
+    "crates/jocko-coordinator",
+    "crates/jocko-broker",
+    "crates/jocko",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+crc = "3.0"
+crc32c = "0.6"
+dashmap = "6.1"
+futures = "0.3"
+hmac = "0.12"
+indexmap = "2.9"
+kafka-protocol = { version = "0.18.0", features = ["broker", "client", "gzip", "snappy", "lz4", "zstd", "messages_enums"] }
+libc = "0.2"
+openraft = { version = "0.10.2", features = ["tokio-rt", "serde", "type-alias"] }
+parking_lot = "0.12"
+pbkdf2 = { version = "0.12", features = ["hmac", "sha2"] }
+prometheus = "0.14"
+rand = "0.9"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+x509-parser = "0.18"
+
+# Internal workspace crates
+jocko-storage = { path = "crates/jocko-storage" }
+jocko-raft = { path = "crates/jocko-raft" }
+jocko-security = { path = "crates/jocko-security" }
+jocko-coordinator = { path = "crates/jocko-coordinator" }
+jocko-broker = { path = "crates/jocko-broker" }
+
+# Compatibility test clients
+rskafka = "0.6.0"
+rdkafka = { version = "0.40.0", features = ["tokio", "cmake-build", "ssl", "sasl", "zstd"] }
