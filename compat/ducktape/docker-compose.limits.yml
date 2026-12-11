@@ -1,0 +1,29 @@
+---
+# Optional cgroup limits for run.py --resource-limits
+# (used by `make ducktape-three-voter`). Merged over docker-compose.yml;
+# every node gets the same bounds, so each test case runs on an
+# equivalent cluster. Limits cap usage; they do not reserve it.
+
+x-limits: &limits
+  cpus: 2
+  mem_limit: 2g
+  memswap_limit: 2g
+  pids_limit: 2048
+
+services:
+  driver:
+    # Ducktape plus the official Kafka admin tools used for evidence snapshots.
+    cpus: 4
+    mem_limit: 4g
+    memswap_limit: 4g
+    pids_limit: 4096
+  ducker01: *limits
+  ducker02: *limits
+  ducker03: *limits
+  ducker04: *limits
+  ducker05: *limits
+  ducker06: *limits
+  ducker07: *limits
+  ducker08: *limits
+  ducker09: *limits
+  ducker10: *limits

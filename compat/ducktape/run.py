@@ -25,6 +25,7 @@ DUCKTAPE_IMAGE = os.environ.get("JOCKO_DUCKTAPE_IMAGE", "jocko-compat-ducktape:l
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 COMPOSE_FILE = SCRIPT_DIR / "docker-compose.yml"
+LIMITS_COMPOSE_FILE = SCRIPT_DIR / "docker-compose.limits.yml"
 DOCKERFILE = SCRIPT_DIR / "Dockerfile"
 
 UPSTREAM = "/opt/kafka-src/tests/kafkatest/tests"
@@ -36,11 +37,21 @@ SECURITY = "core/security_test.py::SecurityTest.test_client_ssl_endpoint_validat
 CONSUMER = "client/consumer_test.py::OffsetValidationTest"
 ISOLATED = "ISOLATED_KRAFT"
 COMBINED = "COMBINED_KRAFT"
+THREE_VOTER = "three_voter"
+BOOTSTRAPS = {
+    None: "/opt/jocko-ducktape/jocko_ducktape/bootstrap.py",
+    THREE_VOTER: "/opt/jocko-ducktape/jocko_ducktape/three_voter_bootstrap.py",
+}
+SETUP_INVALID = "SETUP INVALID"
 
 
-def case(spec, root=UPSTREAM, **parameters):
-    return {"spec": f"{root}/{spec}", "label": spec.split("::")[-1],
+def case(spec, root=UPSTREAM, topology=None, **parameters):
+    item = {"spec": f"{root}/{spec}", "label": spec.split("::")[-1],
             "parameters": parameters or None}
+    if topology is not None:
+        # A topology case always starts on freshly created containers.
+        item.update(topology=topology, fresh_cluster=True)
+    return item
 
 
 # No injected parameters means run the source method's entire decorated matrix.
@@ -93,6 +104,33 @@ SUITES = {
               SUPPLEMENTAL)],
 }
 
+# Opt-in suites run upstream tests on a different topology. They are not part of
+# "all" and their results are reported separately from the suites above.
+OPT_IN_SUITES = {
+    # The same upstream 12-case matrix as the consumer suite, on three combined
+    # broker/voter nodes instead of two (see jocko_ducktape/three_voter.py).
+    "broker_failure_three_voter": [
+        case(f"{CONSUMER}.test_broker_failure", topology=THREE_VOTER, clean_shutdown=clean,
+             enable_autocommit=auto, metadata_quorum=ISOLATED, use_new_coordinator=protocol is not None,
+             **({"group_protocol": protocol} if protocol else {}))
+        for clean in (False, True) for auto in (False, True)
+        for protocol in (None, "classic", "consumer")
+    ],
+}
+
+
+def load_three_voter_report() -> Any:
+    """Load the host-side matrix summarizer that sits next to this script."""
+    import importlib.util  # noqa: PLC0415
+
+    sys.dont_write_bytecode = True  # keep the source tree free of __pycache__
+    spec = importlib.util.spec_from_file_location("three_voter_report", SCRIPT_DIR / "three_voter_report.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load three_voter_report.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 class DucktapeRunner:
     def __init__(self, args: argparse.Namespace) -> None:
@@ -100,19 +138,19 @@ class DucktapeRunner:
         self.env = os.environ.copy()
         self.env["JOCKO_DUCKTAPE_IMAGE"] = DUCKTAPE_IMAGE
         self.env["PODMAN_COMPOSE_WARNING_LOGS"] = "false"
+        self.cluster_used = False
+        self.evidence_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None
+
+    def compose_cmd(self) -> list[str]:
+        cmd = ["docker", "compose", "-p", PROJECT_NAME, "-f", str(COMPOSE_FILE)]
+        if self.args.resource_limits:
+            cmd.extend(["-f", str(LIMITS_COMPOSE_FILE)])
+        return cmd
 
     def compose(
         self, *cmd_args: str, timeout: int = 180, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [
-            "docker",
-            "compose",
-            "-p",
-            PROJECT_NAME,
-            "-f",
-            str(COMPOSE_FILE),
-            *cmd_args,
-        ]
+        cmd = [*self.compose_cmd(), *cmd_args]
         proc = subprocess.run(
             cmd,
             env=self.env,
@@ -161,6 +199,7 @@ class DucktapeRunner:
             self.compose("exec", "-T", "driver", "sh", "-ec",
                 "printf '%s %s\\n' \"$1\" \"$2\" >> /root/.ssh/known_hosts", "_", host, host_key)
         self.wait_for_ssh(timeout=60)
+        self.cluster_used = False
 
     def down(self) -> None:
         self.compose("down", "-v", timeout=120)
@@ -168,18 +207,7 @@ class DucktapeRunner:
     def driver_exec(
         self, cmd_args: list[str], *, timeout: int = 1800
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [
-            "docker",
-            "compose",
-            "-p",
-            PROJECT_NAME,
-            "-f",
-            str(COMPOSE_FILE),
-            "exec",
-            "-T",
-            "driver",
-            *cmd_args,
-        ]
+        cmd = [*self.compose_cmd(), "exec", "-T", "driver", *cmd_args]
         return subprocess.run(
             cmd,
             env=self.env,
@@ -220,13 +248,48 @@ class DucktapeRunner:
             print(f"  -> {status}: {r['test_id']}", flush=True)
         return rows
 
+    def collect_evidence(self, run_idx: int, item: dict[str, Any], res: list[dict[str, Any]],
+                         started: float) -> None:
+        """Copy one invocation's Ducktape results out of the driver before teardown."""
+        if self.evidence_dir is None:
+            return
+        dest = self.evidence_dir / f"{run_idx:03d}"
+        dest.mkdir(parents=True, exist_ok=True)
+        driver = self.compose("ps", "-q", "driver", check=False).stdout.strip()
+        copied = subprocess.run(
+            ["docker", "cp", f"{driver}:/tmp/ducktape-results-{run_idx:03d}", str(dest / "ducktape")],
+            env=self.env, capture_output=True, text=True, timeout=300, check=False,
+        ) if driver else None
+        image = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", DUCKTAPE_IMAGE],
+                               env=self.env, capture_output=True, text=True, timeout=60, check=False)
+        ids = self.compose("ps", "-q", check=False).stdout.split()
+        inspect = subprocess.run(
+            ["docker", "inspect", "--format",
+             "{{.Name}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}", *ids],
+            env=self.env, capture_output=True, text=True, timeout=60, check=False) if ids else None
+        containers = [dict(zip(("name", "nano_cpus", "memory", "pids_limit"), line.split()))
+                      for line in (inspect.stdout.splitlines() if inspect else [])]
+        meta = {
+            "index": run_idx, "label": item["label"], "spec": item["spec"],
+            "parameters": item["parameters"], "topology": item.get("topology"),
+            "fresh_cluster": bool(item.get("fresh_cluster")), "compose_project": PROJECT_NAME,
+            "resource_limits": bool(self.args.resource_limits), "driver_container": driver,
+            "image": DUCKTAPE_IMAGE, "image_id": image.stdout.strip(), "containers": containers,
+            "kafka_version": KAFKA_VERSION, "kafka_commit": KAFKA_COMMIT, "kafka_image": KAFKA_IMAGE,
+            "started": started, "finished": time.time(), "results": res,
+            "copy_error": None if copied and copied.returncode == 0 else
+            (copied.stderr if copied else "driver container not found"),
+        }
+        (dest / "item.json").write_text(json.dumps(meta, indent=2) + "\n")
+
     def run_ducktape_item(
-        self, run_idx: int, label: str, spec: str, parameters: dict[str, Any] | None
+        self, run_idx: int, label: str, spec: str, parameters: dict[str, Any] | None,
+        topology: str | None = None,
     ) -> list[dict[str, Any]]:
         results_dir = f"/tmp/ducktape-results-{run_idx:03d}"
         cmd = [
             "/opt/ducktape-venv/bin/python",
-            "/opt/jocko-ducktape/jocko_ducktape/bootstrap.py",
+            BOOTSTRAPS[topology],
             "--cluster-file",
             "/etc/ducktape/cluster.json",
             "--results-root",
@@ -242,6 +305,8 @@ class DucktapeRunner:
 
         print(f"\n[ducktape] Running {label} ...", flush=True)
         print(f"  spec: {spec}", flush=True)
+        if topology is not None:
+            print(f"  topology: {topology}", flush=True)
         if parameters is not None:
             print(f"  params: {json.dumps(parameters)}", flush=True)
 
@@ -273,14 +338,13 @@ class DucktapeRunner:
 
         return parsed_results
 
-    def run(self) -> int:
-        if not self.args.skip_build:
-            self.build_image()
-
+    def select_items(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if self.args.spec:
             params = json.loads(self.args.parameters) if self.args.parameters else None
-            items.append({"label": self.args.spec, "spec": self.args.spec, "parameters": params})
+            items.append({"label": self.args.spec, "spec": self.args.spec, "parameters": params,
+                          **({"topology": self.args.topology, "fresh_cluster": True}
+                             if self.args.topology else {})})
         else:
             selected = (
                 list(SUITES.keys())
@@ -288,30 +352,57 @@ class DucktapeRunner:
                 else [s.strip() for s in self.args.suite.split(",") if s.strip()]
             )
             for s in selected:
-                if s not in SUITES:
+                if s not in SUITES and s not in OPT_IN_SUITES:
                     raise SystemExit(
-                        f"Unknown suite {s!r}; valid choices: all, {', '.join(SUITES.keys())}"
+                        f"Unknown suite {s!r}; valid choices: all, "
+                        f"{', '.join([*SUITES.keys(), *OPT_IN_SUITES.keys()])}"
                     )
-                items.extend(SUITES[s])
+                items.extend(SUITES.get(s) or OPT_IN_SUITES[s])
+        return items
 
+    def run_item(self, idx: int, item: dict[str, Any], last: bool) -> list[dict[str, Any]]:
+        if item.get("fresh_cluster") and self.cluster_used:
+            print("[ducktape] Recreating containers for a fresh cluster ...", flush=True)
+            self.down()
+            self.up()
+        self.cluster_used = True
+        started = time.time()
+        timed_out = False
+        try:
+            res = self.run_ducktape_item(
+                idx, item["label"], item["spec"], item["parameters"], item.get("topology")
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            res = self.read_results(f"/tmp/ducktape-results-{idx:03d}", item["label"])
+            res.append({"suite": item["label"], "test_id": item["spec"], "status": "FAIL",
+                        "duration_s": exc.timeout, "summary": f"Harness timeout after {exc.timeout}s"})
+            print(res[-1]["summary"], flush=True)
+        if item.get("topology"):
+            # The topology probe refuses to signal a broker when its preconditions do not
+            # hold. That is not a broker result, so it is not counted as a failure.
+            for r in res:
+                if r["status"] == "FAIL" and SETUP_INVALID in r["summary"]:
+                    r["status"] = "SETUP_INVALID"
+                r["topology"] = item["topology"]
+        self.collect_evidence(idx, item, res, started)
+        if timed_out:
+            # Killing compose exec alone does not stop the remote test workers.
+            self.down()
+            if not last:
+                self.up()
+        return res
+
+    def run(self) -> int:
+        if not self.args.skip_build:
+            self.build_image()
+
+        items = self.select_items()
         all_results: list[dict[str, Any]] = []
         try:
             self.up()
             for idx, item in enumerate(items, start=1):
-                try:
-                    res = self.run_ducktape_item(
-                        idx, item["label"], item["spec"], item["parameters"]
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    res = self.read_results(f"/tmp/ducktape-results-{idx:03d}", item["label"])
-                    res.append({"suite": item["label"], "test_id": item["spec"], "status": "FAIL",
-                                "duration_s": exc.timeout, "summary": f"Harness timeout after {exc.timeout}s"})
-                    print(res[-1]["summary"], flush=True)
-                    # Killing compose exec alone does not stop the remote test workers.
-                    self.down()
-                    if idx < len(items):
-                        self.up()
-                all_results.extend(res)
+                all_results.extend(self.run_item(idx, item, last=idx == len(items)))
                 if self.args.report_json:
                     # Preserve completed matrix results if a later invocation is interrupted.
                     Path(self.args.report_json).write_text(json.dumps({"results": all_results}, indent=2) + "\n")
@@ -336,10 +427,21 @@ class DucktapeRunner:
         passed_n = sum(1 for r in all_results if r["status"] == "PASS")
         failed_n = sum(1 for r in all_results if r["status"] == "FAIL")
         ignored_n = sum(1 for r in all_results if r["status"] not in ("PASS", "FAIL"))
+        invalid_n = sum(1 for r in all_results if r["status"] == "SETUP_INVALID")
         print(
-            f"\nSummary: {passed_n} passed, {failed_n} failed, {ignored_n} ignored/skipped",
+            f"\nSummary: {passed_n} passed, {failed_n} failed, {ignored_n} ignored/skipped"
+            + (f" ({invalid_n} setup invalid)" if invalid_n else ""),
             flush=True,
         )
+
+        if self.evidence_dir is not None and any(item.get("topology") == THREE_VOTER for item in items):
+            three_voter_report = load_three_voter_report()
+            rows = three_voter_report.collect(self.evidence_dir)
+            matrix = three_voter_report.render_markdown(rows)
+            (self.evidence_dir / "three_voter_matrix.json").write_text(json.dumps(rows, indent=2) + "\n")
+            (self.evidence_dir / "three_voter_matrix.md").write_text(matrix)
+            print("\n## Three-voter broker failure matrix\n")
+            print(matrix, flush=True)
 
         if self.args.report_json:
             report = {
@@ -363,10 +465,17 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         default="all",
-        help=f"Comma-separated suites or 'all' (choices: {', '.join(SUITES.keys())})",
+        help=f"Comma-separated suites or 'all' (choices: {', '.join(SUITES.keys())}; "
+             f"opt-in, not in 'all': {', '.join(OPT_IN_SUITES.keys())})",
     )
     parser.add_argument("--spec", default="", help="Run a single explicit Ducktape test spec")
     parser.add_argument("--parameters", default="", help="JSON --parameters dict for --spec")
+    parser.add_argument("--topology", choices=[THREE_VOTER], default=None,
+                        help="Run --spec with an opt-in topology on fresh containers")
+    parser.add_argument("--resource-limits", action="store_true",
+                        help=f"Apply the CPU/memory/PID limits in {LIMITS_COMPOSE_FILE.name}")
+    parser.add_argument("--evidence-dir", default="",
+                        help="Copy each invocation's Ducktape results here before teardown")
     parser.add_argument("--skip-build", action="store_true", help="Skip docker build")
     parser.add_argument(
         "--build-jobs",
