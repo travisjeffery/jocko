@@ -44,8 +44,8 @@ Advertised via `ApiVersions` (API key `18`), matching [`crates/jocko-broker/src/
 | `42` | `DeleteGroups` | `0–2` | Removes inactive consumer groups and their committed offsets |
 | `43` | `ElectLeaders` | `0–2` | Preferred and unclean partition leader election |
 | `44` | `IncrementalAlterConfigs` | `0–1` | `SET`, `DELETE`, `APPEND`, `SUBTRACT` dynamic config updates |
-| `45` | `AlterPartitionReassignments` | `0–1` | Online partition replica reassignment (applied immediately; cancelling returns `NO_REASSIGNMENT_IN_PROGRESS` because no reassignment is left pending) |
-| `46` | `ListPartitionReassignments` | `0` | Inspects active partition reassignments |
+| `45` | `AlterPartitionReassignments` | `0–1` | KIP-455 two-phase online partition replica reassignment (completes immediately if all target replicas are already in ISR, otherwise tracks `adding_replicas`/`removing_replicas` until ISR catch-up) and cancellation of in-progress reassignments |
+| `46` | `ListPartitionReassignments` | `0` | Lists ongoing partition reassignments (returns all active reassignments; topic/partition filters are ignored) |
 | `47` | `OffsetDelete` | `0` | Deletes committed offsets for specific topic-partitions of a group |
 | `48` | `DescribeClientQuotas` | `0–1` | Queries per-user and per-client-id throughput quotas |
 | `49` | `AlterClientQuotas` | `0–1` | Creates/updates/removes producer and consumer byte-rate quotas |
@@ -72,7 +72,7 @@ Advertised via `ApiVersions` (API key `18`), matching [`crates/jocko-broker/src/
 - **Log compaction**: `cleanup.policy=compact` and `cleanup.policy=compact,delete`, retaining the latest value per key, honoring `min.compaction.lag.ms`, and expiring null-value tombstones after `delete.retention.ms`.
 
 ### Clustering, Consensus & Replication (`jocko-raft`, `jocko-broker`)
-- **Zero ZooKeeper**: Embedded Raft controller (`openraft`) replicating broker registrations, topics, partitions, leaders, epochs, ISR, configs, ACLs, SCRAM credentials, quotas, producer ID allocation, and committed consumer offsets. Transaction coordinator state is held in memory (see Known Differences).
+- **Zero ZooKeeper**: Embedded Raft controller (`openraft`) replicating broker registrations, topics, partitions, leaders, epochs, ISR, configs, ACLs, SCRAM credentials, quotas, producer ID allocation, committed consumer offsets, classic/KIP-848 consumer group snapshots, and transaction coordinator state (best-effort snapshot writes; see Known Differences and Durability limit below).
 - **Controller request forwarding**: KIP-590 style forwarding of metadata mutations from follower brokers to the active Raft controller leader.
 - **Dynamic membership**: New brokers join an existing cluster via `--join <peer-raft-addr>` (added as Raft learner then promoted to voter).
 - **Data replication**: Followers replicate partition logs from leaders using Kafka `OffsetForLeaderEpoch` (truncation on divergence) and `Fetch` requests; leaders track follower progress, advance high watermark, expand/shrink ISR (`replica.lag.time.max.ms`), enforce `min.insync.replicas` for `acks=all`, and automatically elect new leaders on broker failure.
@@ -362,7 +362,7 @@ To keep Jocko simple to operate as a single binary, the following Apache Kafka f
 | **Tiered Storage (KIP-405)** | Not implemented; storage is local disk with segment retention and `retention.disk.percent`. |
 | **JBOD multi-log-dir movement** | Single `--data-dir` per broker (`AlterReplicaLogDirs` not implemented). |
 | **Kafka Connect / MirrorMaker / Streams runtime** | External client frameworks can connect to Jocko over the Kafka protocol, but Jocko does not embed Connect or Streams worker runtimes. |
-| **Transaction coordinator durability** | Transaction coordinator state (transactional ID → producer ID/epoch, ongoing transaction partitions, staged `TxnOffsetCommit` offsets) lives in memory on the coordinator broker and is not replicated through Raft. A coordinator restart or controller failover loses in-flight transactions; clients recover by calling `InitProducerId` again. Already-written `COMMIT`/`ABORT` markers, partition data, and committed offsets are durable. |
-| **Partition reassignment** | `AlterPartitionReassignments` applies the new replica set immediately rather than staging `adding`/`removing` replicas, so there is nothing to cancel and `ListPartitionReassignments` normally reports no ongoing reassignments. |
+| **Coordinator snapshot durability** | Classic/KIP-848 consumer group snapshots and transaction coordinator state (`TransactionRecord`) are replicated via Raft and hydrated on controller startup/failover (resuming `PrepareCommit`/`PrepareAbort` marker writes). However, snapshot `raft.apply(...)` errors are ignored rather than surfaced to client RPCs, and if marker delivery exhausts its retry budget the coordinator still completes the transaction — so atomicity is not guaranteed during prolonged outages or quorum loss. |
+| **`ListPartitionReassignments` filtering** | `AlterPartitionReassignments` supports KIP-455 two-phase reassignment and cancellation, while `ListPartitionReassignments` ignores request topic/partition filters and returns all ongoing reassignments. |
 | **`DescribeTopicPartitions` pagination** | `cursor` and `response_partition_limit` are ignored; all requested partitions are returned in a single response with no `next_cursor`. |
 | **Multi-listener / separate advertised listener maps** | Single Kafka client listener per broker (configured via `--broker-addr`, `--advertised-addr`, and `--security-protocol`). |
