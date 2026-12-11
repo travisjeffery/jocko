@@ -149,7 +149,41 @@ def case_row(item: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, An
         "driver_container": item.get("driver_container"),
     }
     row.update(_changes(events, target))
+    row["consumed_at_kill"] = ((kill or {}).get("counters") or {}).get("total_consumed")
     return row
+
+
+def consumer_events(case_dir: Path, events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Partition assignment callbacks from the verifiable consumers, relative to the signal.
+
+    Only callbacks before `stop_all` starts are "during the test"; stopping revokes everything.
+    """
+    kill = _first(events, "kill")
+    stop = _first(events, "consumer_stop_all")
+    if not kill:
+        return {}
+    kill_ms = kill["wall"] * 1000
+    stop_ms = (stop["wall"] - stop.get("seconds", 0)) * 1000 if stop else float("inf")
+    startups, moves = [], []
+    for f in sorted(case_dir.rglob("verifiable_consumer.stdout")):
+        node = f.parent.name
+        for line in f.read_text(errors="replace").splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            name, ts = e.get("name"), e.get("timestamp")
+            if name == "startup_complete":
+                startups.append(ts)
+            elif name in ("partitions_assigned", "partitions_revoked") and e.get("partitions") and ts < stop_ms:
+                moves.append({"t": round((ts - kill_ms) / 1000, 3), "node": node, "event": name,
+                              "partitions": [p.get("partition") for p in e["partitions"]]})
+    moves.sort(key=lambda m: m["t"])
+    return {
+        "consumers_started_s_before_kill": round((kill_ms - min(startups)) / 1000, 3) if startups else None,
+        "assignment_changes_before_kill": [m for m in moves if m["t"] < 0],
+        "assignment_changes_after_kill": [m for m in moves if m["t"] >= 0],
+    }
 
 
 def collect(evidence_dir: Path | str) -> list[dict[str, Any]]:
@@ -161,7 +195,9 @@ def collect(evidence_dir: Path | str) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         for f in sorted(item_file.parent.rglob(EVIDENCE_FILE)):
             events.extend(json.loads(line) for line in f.read_text().splitlines() if line.strip())
-        rows.append(case_row(item, events))
+        row = case_row(item, events)
+        row.update(consumer_events(item_file.parent, events))
+        rows.append(row)
     return rows
 
 
@@ -179,9 +215,10 @@ def _fmt(v: Any) -> str:
 
 def render_markdown(rows: list[dict[str, Any]]) -> str:
     head = ("| Shutdown | Autocommit | Coordinator / protocol | Result | Time (s) | Voters | "
-            "Controller | Leader / ISR | Coordinator | Process exit (s) | Rebalances | "
-            "+1000 consumed (s) | stop_all (s) | Position = consumed (= last commit) |")
-    lines = [head, "|---|---|---|---|---:|---|---|---|---|---:|---|---:|---:|---|"]
+            "Controller | Leader / ISR | Coordinator | Process exit (s) | Consumed at signal | "
+            "Partition moves after signal (s) | Rebalances | +1000 consumed (s) | stop_all (s) | "
+            "Position = consumed (= last commit) |")
+    lines = [head, "|---|---|---|---|---:|---|---|---|---|---:|---:|---|---|---:|---:|---|"]
     for r in rows:
         shutdown = "clean (SIGTERM)" if r["clean_shutdown"] else "hard (SIGKILL)"
         if r["signal"] and r["expected_signal"] and r["signal"] != r["expected_signal"]:
@@ -190,12 +227,15 @@ def render_markdown(rows: list[dict[str, Any]]) -> str:
         result = f"**{r['result']}**"
         if r["cause"] and r["status"] != "PASS":
             result += f": {r['cause'][:120]}"
+        moved = [m for m in r.get("assignment_changes_after_kill") or [] if m["event"] == "partitions_assigned"]
+        moves = ", ".join(f"+{m['t']:.1f}" for m in moved) if moved else "none"
         lines.append(
             f"| {shutdown} | {_fmt(r['enable_autocommit'])} | {r['coordinator']} | {result} | "
             f"{_fmt(r['duration_s'])} | {_fmt(r['voters_before'])} | "
             f"{_fmt(r['controller_before'])} → {_fmt(r['controller_after'])} | "
             f"{_fmt(r['leader_before'])} / {_fmt(r['isr_before'])} → {_fmt(r['leader_after'])} / {_fmt(r['isr_after'])} | "
             f"{_fmt(r['coordinator_before'])} → {_fmt(r['coordinator_after'])} | {_fmt(r['process_exit_s'])} | "
+            f"{_fmt(r.get('consumed_at_kill'))} | {moves} | "
             f"{_fmt(r['rebalances_before'])} → {_fmt(r['rebalances_after'])} | {_fmt(r['await_1000_s'])} | "
             f"{_fmt(r['stop_all_s'])} | {_fmt(r['position'])} = {_fmt(r['total_consumed'])}{commit} |"
         )

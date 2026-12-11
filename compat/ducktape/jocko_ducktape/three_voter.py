@@ -139,6 +139,9 @@ class _Probe:
                             "--group", self.group, "--state"),
             "group_offsets": ("kafka-consumer-groups.sh", "--bootstrap-server", bs, "--describe",
                               "--group", self.group),
+            # Member epochs with current and target assignments (KIP-848 groups).
+            "group_members": ("kafka-consumer-groups.sh", "--bootstrap-server", bs, "--describe",
+                              "--group", self.group, "--members", "--verbose"),
         }
         t0 = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(calls)) as pool:

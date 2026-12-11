@@ -141,7 +141,8 @@ class ReportTest(unittest.TestCase):
             {"phase": "before_kill", "since_kill": None, "attempt": 1, "target": 1, "signal": "SIGTERM",
              "expected_signal": "SIGTERM", "checks": {"valid": True, "reasons": []},
              "counters": {"num_rebalances": 1}, "summary": pre_summary},
-            {"phase": "kill", "since_kill": 0.0, "target": 1, "signal": "SIGTERM", "iso": "t"},
+            {"phase": "kill", "since_kill": 0.0, "target": 1, "signal": "SIGTERM", "iso": "t",
+             "wall": 1000.0, "counters": {"total_consumed": 0}},
             {"phase": "readyz", "since_kill": 0.4, "broker": 1, "target": True, "unreachable": "<x>"},
             {"phase": "readyz", "since_kill": 1.5, "broker": 2, "target": False, "status": "ok",
              "controller_id": 3, "live_brokers": 2, "raft_term": 2},
@@ -150,7 +151,7 @@ class ReportTest(unittest.TestCase):
              "graceful_shutdown_log_lines": 1},
             {"phase": "await_consumed", "since_kill": 3.0, "seconds": 3.0, "consumed_before": 10,
              "consumed_after": 1010, "error": None},
-            {"phase": "consumer_stop_all", "since_kill": 4.0, "seconds": 1.4, "error": None,
+            {"phase": "consumer_stop_all", "since_kill": 4.0, "wall": 1004.0, "seconds": 1.4, "error": None,
              "num_rebalances": 1, "total_consumed": 7608, "position": 7608, "last_commit": 7608},
             {"phase": "final", "since_kill": 9.0, "restarts_after_kill": 0, "target_pids": [],
              "counters": {}, "summary": final_summary},
@@ -160,6 +161,21 @@ class ReportTest(unittest.TestCase):
             nested = case_dir / "ducktape" / "session" / "OffsetValidationTest" / "1"
             nested.mkdir(parents=True)
             (nested / "three_voter_evidence.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            p0 = [{"topic": "test_topic", "partition": 0}]
+            stdout = {  # timestamps in ms; the signal is at 1000 s and stop_all starts at 1002.6 s
+                "ducker04": [{"name": "startup_complete", "timestamp": 996_000},
+                             {"name": "partitions_assigned", "timestamp": 996_200, "partitions": p0},
+                             {"name": "partitions_revoked", "timestamp": 1_001_500, "partitions": p0}],
+                "ducker05": [{"name": "startup_complete", "timestamp": 996_100},
+                             {"name": "partitions_assigned", "timestamp": 996_300, "partitions": []},
+                             {"name": "partitions_assigned", "timestamp": 1_001_520, "partitions": p0},
+                             {"name": "partitions_revoked", "timestamp": 1_003_000, "partitions": p0}],
+            }
+            for node, lines in stdout.items():
+                d = nested / "VerifiableConsumer-0-1" / node
+                d.mkdir(parents=True)
+                (d / "verifiable_consumer.stdout").write_text(
+                    "".join(json.dumps(e) + "\n" for e in lines) + "not json\n")
             (case_dir / "item.json").write_text(json.dumps({
                 "index": 1, "topology": "three_voter", "parameters": params,
                 "results": [{"status": "PASS", "duration_s": 42.5, "summary": ""}]}))
@@ -178,9 +194,16 @@ class ReportTest(unittest.TestCase):
                          (1.5, 6.0, 0.4))
         self.assertEqual(row["await_consumed"], 1000)
         self.assertTrue(row["last_commit_checked"])
+        self.assertEqual(row["consumed_at_kill"], 0)
+        self.assertEqual(row["consumers_started_s_before_kill"], 4.0)
+        self.assertEqual([(m["t"], m["node"], m["event"]) for m in row["assignment_changes_before_kill"]],
+                         [(-3.8, "ducker04", "partitions_assigned")])
+        self.assertEqual([(m["t"], m["node"], m["event"]) for m in row["assignment_changes_after_kill"]],
+                         [(1.5, "ducker04", "partitions_revoked"), (1.52, "ducker05", "partitions_assigned")])
         table = report.render_markdown(rows)
         self.assertIn("clean (SIGTERM)", table)
         self.assertIn("7608 = 7608 = 7608", table)
+        self.assertIn("| 0 | +1.5 | 1 → 1 |", table)
         self.assertIn("Totals: 1 PASS", table)
 
     def test_setup_invalid_label(self):
