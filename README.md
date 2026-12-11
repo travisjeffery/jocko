@@ -23,7 +23,7 @@ Kafka-compatible distributed commit log broker in Rust — single binary, zero Z
 - **Security**: TLS/mTLS (`rustls`), SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), dynamic Raft-replicated SCRAM credentials, `StandardAuthorizer`-compatible ACLs, and per-user/client-id throughput quotas
 - **Observability & CLI**: Built-in Prometheus `/metrics`, `/healthz`, `/readyz`, structured logs, and admin/produce/consume CLI in the same binary
 
-See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)** and **[Configuration & Operations Guide](docs/configuration.md)**.
+See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[Configuration & Operations Guide](docs/configuration.md)**, and **[Using Jocko from Go](docs/using-from-go.md)**.
 
 ## Architecture & Workspace Layout
 
@@ -32,7 +32,8 @@ See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)** and 
 ├── config.example.toml         annotated TOML broker config
 ├── docs/
 │   ├── compatibility.md        Kafka wire-protocol & feature parity matrix
-│   └── configuration.md        build, CLI, config, clustering & security guide
+│   ├── configuration.md        build, CLI, config, clustering & security guide
+│   └── using-from-go.md        using Rust Jocko from Go (service, subprocess, FFI)
 ├── _examples/
 │   ├── cluster/                local & Docker Compose 3-node cluster guide
 │   └── clients/                Kafka client usage examples
@@ -80,6 +81,16 @@ Or build the standalone container image:
 ```bash
 docker build -t travisjeffery/jocko:latest .
 ```
+
+## Using from Go
+
+Jocko speaks the standard Apache Kafka wire protocol, so Go applications can use the Rust broker without a JVM or ZooKeeper:
+
+- **Separate service or sidecar (recommended):** run the standalone `jocko` binary or Docker/Compose image and connect with `franz-go`, `segmentio/kafka-go`, `confluent-kafka-go`, or `IBM/sarama`.
+- **Embedded subprocess / test harness:** launch `jocko broker` from Go via `os/exec` (zero `cgo`) with a temporary data directory, `/readyz` polling, and graceful `SIGINT`/`SIGTERM` shutdown.
+- **In-process FFI & legacy Go bridge:** see the guide for the C-ABI FFI wrapper pattern over `jocko-broker` / `jocko-storage` and for pinning the final Go commit (`15b2579`, immediately before PR #190 / `68b707f`) while migrating.
+
+See **[docs/using-from-go.md](docs/using-from-go.md)** for full examples and trade-offs.
 
 ## Testing
 
