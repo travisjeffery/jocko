@@ -27,7 +27,7 @@ Advertised via `ApiVersions` (API key `18`), matching [`crates/jocko-broker/src/
 | `20` | `DeleteTopics` | `1–6` | Deletion by topic name or UUID, local log cleanup |
 | `21` | `DeleteRecords` | `0–2` | Advances partition log start offset and purges eligible closed segments |
 | `22` | `InitProducerId` | `0–5` | Monotonic Raft-allocated producer IDs, transactional ID registration, KIP-360 epoch bump & fencing |
-| `23` | `OffsetForLeaderEpoch` | `2–4` | Leader-epoch checkpoint lookup for follower truncation and consumer divergence checks |
+| `23` | `OffsetForLeaderEpoch` | `2–4` | Leader-epoch history lookup for follower truncation and consumer divergence checks |
 | `24` | `AddPartitionsToTxn` | `0–5` | Registers topic-partitions in active transactions (v0–3 and v4+ batched) |
 | `25` | `AddOffsetsToTxn` | `0–4` | Registers consumer group offset commits in a consume-transform-produce transaction |
 | `26` | `EndTxn` | `0–4` | Two-phase commit/abort: writes `COMMIT`/`ABORT` control batches, finalizes/discards staged group offsets |
@@ -44,7 +44,7 @@ Advertised via `ApiVersions` (API key `18`), matching [`crates/jocko-broker/src/
 | `42` | `DeleteGroups` | `0–2` | Removes inactive consumer groups and their committed offsets |
 | `43` | `ElectLeaders` | `0–2` | Preferred and unclean partition leader election |
 | `44` | `IncrementalAlterConfigs` | `0–1` | `SET`, `DELETE`, `APPEND`, `SUBTRACT` dynamic config updates |
-| `45` | `AlterPartitionReassignments` | `0–1` | Online partition replica reassignment and cancellation |
+| `45` | `AlterPartitionReassignments` | `0–1` | Online partition replica reassignment (applied immediately; cancelling returns `NO_REASSIGNMENT_IN_PROGRESS` because no reassignment is left pending) |
 | `46` | `ListPartitionReassignments` | `0` | Inspects active partition reassignments |
 | `47` | `OffsetDelete` | `0` | Deletes committed offsets for specific topic-partitions of a group |
 | `48` | `DescribeClientQuotas` | `0–1` | Queries per-user and per-client-id throughput quotas |
@@ -58,21 +58,21 @@ Advertised via `ApiVersions` (API key `18`), matching [`crates/jocko-broker/src/
 | `66` | `ListTransactions` | `0–1` | Lists transactions with state and producer ID filters |
 | `68` | `ConsumerGroupHeartbeat` | `0–1` | KIP-848 next-gen consumer group protocol with server-side `uniform` and `range` assignors and cooperative reconciliation |
 | `69` | `ConsumerGroupDescribe` | `0–1` | Introspects KIP-848 consumer group epochs, members, and target/current assignments |
-| `75` | `DescribeTopicPartitions` | `0` | Paginated topic-partition metadata listing |
+| `75` | `DescribeTopicPartitions` | `0` | Topic-partition metadata listing (returns all requested partitions in one response; `cursor` and `response_partition_limit` are ignored) |
 
 ## Feature Parity Overview
 
 ### Storage & Commit Log (`jocko-storage`)
 - **Wire format**: Kafka RecordBatch v2 (`magic = 2`), CRC32C checksum verification, legacy MessageSet v0/v1 automatic upconversion.
-- **Fast path**: Zero-decompression append when topic uses `compression.type=producer` and `message.timestamp.type=CreateTime` (assigns base offsets and recomputes CRC32C in place).
+- **Fast path**: Zero-decompression append when topic uses `compression.type=producer` and `message.timestamp.type=CreateTime` (patches base offset and partition leader epoch, which sit outside the CRC32C-covered region; `LogAppendTime` topics also rewrite timestamps and recompute CRC32C).
 - **Compression codecs**: `none`/`uncompressed`, `gzip`, `snappy`, `lz4`, `zstd` (producer passthrough or broker-side recompression).
 - **Timestamps**: `CreateTime` and `LogAppendTime`, sparse `.index` (offset → position) and `.timeindex` (timestamp → offset) with binary search.
-- **Durability & recovery**: Crash recovery truncating partial trailing batches, leader-epoch checkpointing (`leader-epoch-checkpoint.json`), persistent producer state snapshots (`producer-state.json`).
+- **Durability & recovery**: Crash recovery truncating partial trailing batches, and a per-partition `producer-state.json` snapshot persisting producer sequence/epoch state, aborted-transaction index, and leader-epoch history.
 - **Retention**: Time-based (`retention.ms`), size-based (`retention.bytes`), and Jocko's smart disk-utilization retention (`retention.disk.percent`, pruning oldest closed segments when filesystem usage exceeds the configured threshold).
 - **Log compaction**: `cleanup.policy=compact` and `cleanup.policy=compact,delete`, retaining the latest value per key, honoring `min.compaction.lag.ms`, and expiring null-value tombstones after `delete.retention.ms`.
 
 ### Clustering, Consensus & Replication (`jocko-raft`, `jocko-broker`)
-- **Zero ZooKeeper**: Embedded Raft controller (`openraft`) replicating broker registrations, topics, partitions, leaders, epochs, ISR, configs, ACLs, SCRAM credentials, quotas, producer IDs, committed offsets, and transaction state.
+- **Zero ZooKeeper**: Embedded Raft controller (`openraft`) replicating broker registrations, topics, partitions, leaders, epochs, ISR, configs, ACLs, SCRAM credentials, quotas, producer ID allocation, and committed consumer offsets. Transaction coordinator state is held in memory (see Known Differences).
 - **Controller request forwarding**: KIP-590 style forwarding of metadata mutations from follower brokers to the active Raft controller leader.
 - **Dynamic membership**: New brokers join an existing cluster via `--join <peer-raft-addr>` (added as Raft learner then promoted to voter).
 - **Data replication**: Followers replicate partition logs from leaders using Kafka `OffsetForLeaderEpoch` (truncation on divergence) and `Fetch` requests; leaders track follower progress, advance high watermark, expand/shrink ISR (`replica.lag.time.max.ms`), enforce `min.insync.replicas` for `acks=all`, and automatically elect new leaders on broker failure.
@@ -118,4 +118,7 @@ To keep Jocko simple to operate as a single binary, the following Apache Kafka f
 | **Tiered Storage (KIP-405)** | Not implemented; storage is local disk with segment retention and `retention.disk.percent`. |
 | **JBOD multi-log-dir movement** | Single `--data-dir` per broker (`AlterReplicaLogDirs` not implemented). |
 | **Kafka Connect / MirrorMaker / Streams runtime** | External client frameworks can connect to Jocko over the Kafka protocol, but Jocko does not embed Connect or Streams worker runtimes. |
+| **Transaction coordinator durability** | Transaction coordinator state (transactional ID → producer ID/epoch, ongoing transaction partitions, staged `TxnOffsetCommit` offsets) lives in memory on the coordinator broker and is not replicated through Raft. A coordinator restart or controller failover loses in-flight transactions; clients recover by calling `InitProducerId` again. Already-written `COMMIT`/`ABORT` markers, partition data, and committed offsets are durable. |
+| **Partition reassignment** | `AlterPartitionReassignments` applies the new replica set immediately rather than staging `adding`/`removing` replicas, so there is nothing to cancel and `ListPartitionReassignments` normally reports no ongoing reassignments. |
+| **`DescribeTopicPartitions` pagination** | `cursor` and `response_partition_limit` are ignored; all requested partitions are returned in a single response with no `next_cursor`. |
 | **Multi-listener / separate advertised listener maps** | Single Kafka client listener per broker (configured via `--broker-addr`, `--advertised-addr`, and `--security-protocol`). |
