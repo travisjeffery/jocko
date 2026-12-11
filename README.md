@@ -46,6 +46,41 @@ See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[
     └── jocko/                  single-binary CLI (broker, topic, produce, consume, group, config, acl, cluster)
 ```
 
+## Installation
+
+### Prebuilt Binaries (GitHub Releases)
+
+Prebuilt standalone binaries are published on [GitHub Releases](https://github.com/travisjeffery/jocko/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, along with `SHA256SUMS` (see [CHANGELOG.md](CHANGELOG.md) for release notes):
+
+```bash
+VERSION=v0.2.0
+TARGET=x86_64-unknown-linux-gnu # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+BASE_URL="https://github.com/travisjeffery/jocko/releases/download/${VERSION}"
+
+curl -fsSLO "${BASE_URL}/jocko-${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "${BASE_URL}/SHA256SUMS"
+
+# Verify checksum (Linux)
+grep -F "jocko-${VERSION}-${TARGET}.tar.gz" SHA256SUMS | sha256sum -c -
+# Verify checksum (macOS)
+# grep -F "jocko-${VERSION}-${TARGET}.tar.gz" SHA256SUMS | shasum -a 256 -c -
+
+tar -xzf "jocko-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "jocko-${VERSION}-${TARGET}/jocko" /usr/local/bin/jocko
+jocko --version
+```
+
+### Container Image (GHCR)
+
+Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/travisjeffery/jocko:v0.2.0
+docker run --rm -p 9092:9092 -p 9095:9095 ghcr.io/travisjeffery/jocko:v0.2.0
+```
+
+Stable releases publish versioned tags (`v0.2.0`, `0.2.0`, `0.2`) and `latest`.
+
 ## Quick Start
 
 ### Build from Source

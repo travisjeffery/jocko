@@ -1,0 +1,618 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'CHANGELOG.md'
+      - 'Dockerfile'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate release metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate tag, Cargo.toml version, and CHANGELOG entry
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          cargo_data = tomllib.loads(cargo_toml)
+          cargo_version = cargo_data["workspace"]["package"]["version"]
+          semver_pat = r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?"
+          if not re.fullmatch(semver_pat, cargo_version):
+              sys.exit(
+                  f"Invalid [workspace.package].version: {cargo_version!r}"
+              )
+
+          event_name = os.environ["EVENT_NAME"]
+          ref = os.environ["REF"]
+          ref_name = os.environ["REF_NAME"]
+          is_tag_push = event_name == "push" and ref.startswith("refs/tags/v")
+
+          if is_tag_push:
+              tag = ref_name
+              if not re.fullmatch(f"v{semver_pat}", tag):
+                  sys.exit(
+                      f"Tag {tag!r} must match vMAJOR.MINOR.PATCH[-PRE]"
+                  )
+              tag_version = tag[1:]
+              if tag_version != cargo_version:
+                  sys.exit(
+                      f"Tag version mismatch: {tag!r} ({tag_version}) != "
+                      f"Cargo.toml version ({cargo_version})"
+                  )
+              publish = "true"
+          else:
+              tag = f"v{cargo_version}"
+              publish = "false"
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          ver_esc = re.escape(cargo_version)
+          heading_re = re.compile(rf"^## \[v?{ver_esc}\](?:\s*-\s*.*)?$")
+          link_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+          lines = changelog.splitlines()
+          start_idx = None
+          for i, line in enumerate(lines):
+              if heading_re.match(line):
+                  start_idx = i + 1
+                  break
+          if start_idx is None:
+              sys.exit(
+                  f"CHANGELOG.md is missing heading for {cargo_version}"
+              )
+
+          body_lines = []
+          for line in lines[start_idx:]:
+              if line.startswith("## ") or link_re.match(line):
+                  break
+              body_lines.append(line)
+
+          notes = "\n".join(body_lines).strip()
+          if not notes:
+              sys.exit(f"CHANGELOG.md section for {cargo_version} is empty")
+
+          is_prerelease = "true" if "-" in cargo_version else "false"
+          image_name = f"ghcr.io/{os.environ['REPOSITORY'].lower()}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={cargo_version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+              fh.write(f"publish={publish}\n")
+              fh.write(f"image_name={image_name}\n")
+
+          print(
+              f"Validated version={cargo_version} tag={tag} "
+              f"publish={publish} prerelease={is_prerelease} "
+              f"image={image_name}"
+          )
+          PY
+
+  build-binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: [validate]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p jocko
+
+      - name: Smoke-test release binary and inspect dynamic links
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/jocko"
+          ACTUAL_VERSION="$("$BIN" --version)"
+          echo "Binary version: ${ACTUAL_VERSION}"
+          if [ "$ACTUAL_VERSION" != "jocko ${EXPECTED_VERSION}" ]; then
+            echo "Version mismatch: got '${ACTUAL_VERSION}'" >&2
+            exit 1
+          fi
+          "$BIN" --help > /dev/null
+
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            LINKS="$(ldd "$BIN")"
+          else
+            LINKS="$(otool -L "$BIN")"
+          fi
+          echo "$LINKS"
+          BAD_LIBS='lib(ssl|crypto|sasl|zstd|lz4|rdkafka)'
+          if printf '%s\n' "$LINKS" | grep -Eqi "$BAD_LIBS"; then
+            echo "Unexpected external runtime C library link" >&2
+            exit 1
+          fi
+
+      - name: Package release tarball
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BUNDLE="jocko-${TAG}-${TARGET}"
+          STAGE_DIR="$(mktemp -d "${RUNNER_TEMP}/stage.XXXXXX")"
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          mkdir -p "${STAGE_DIR}/${BUNDLE}" "$DIST_DIR"
+          cp "target/${TARGET}/release/jocko" "${STAGE_DIR}/${BUNDLE}/jocko"
+          chmod 755 "${STAGE_DIR}/${BUNDLE}/jocko"
+          cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/${BUNDLE}/"
+          tar -czf "${DIST_DIR}/${BUNDLE}.tar.gz" -C "$STAGE_DIR" "$BUNDLE"
+          ls -lh "${DIST_DIR}/${BUNDLE}.tar.gz"
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-tarball-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/jocko-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-release-assets:
+    name: Assemble checksums and release notes
+    needs: [validate, build-binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-tarball-*
+          merge-multiple: true
+          path: bundle/assets
+
+      - name: Verify tarballs and generate SHA256SUMS
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXPECTED_TARBALLS=(
+            "jocko-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "jocko-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "jocko-${TAG}-aarch64-apple-darwin.tar.gz"
+          )
+
+          cd bundle/assets
+          for tarball in "${EXPECTED_TARBALLS[@]}"; do
+            if [ ! -f "$tarball" ]; then
+              echo "Missing expected release tarball: $tarball" >&2
+              exit 1
+            fi
+            bundle="${tarball%.tar.gz}"
+            check_dir="$(mktemp -d)"
+            tar -xzf "$tarball" -C "$check_dir"
+            test -x "${check_dir}/${bundle}/jocko"
+            test -f "${check_dir}/${bundle}/LICENSE"
+            rm -rf "$check_dir"
+          done
+
+          shopt -s nullglob
+          actual_tarballs=(jocko-*.tar.gz)
+          if [ "${#actual_tarballs[@]}" -ne "${#EXPECTED_TARBALLS[@]}" ]; then
+            echo "Unexpected tarball count: ${#actual_tarballs[@]}" >&2
+            exit 1
+          fi
+
+          LC_ALL=C sha256sum "${EXPECTED_TARBALLS[@]}" \
+            | sort -k 2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          version = os.environ["VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          ver_esc = re.escape(version)
+          heading_re = re.compile(rf"^## \[v?{ver_esc}\](?:\s*-\s*.*)?$")
+          link_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+          lines = changelog.splitlines()
+          start_idx = None
+          for i, line in enumerate(lines):
+              if heading_re.match(line):
+                  start_idx = i + 1
+                  break
+          if start_idx is None:
+              sys.exit(f"CHANGELOG.md is missing heading for {version}")
+
+          body_lines = []
+          for line in lines[start_idx:]:
+              if line.startswith("## ") or link_re.match(line):
+                  break
+              body_lines.append(line)
+
+          notes = "\n".join(body_lines).strip()
+          if not notes:
+              sys.exit(f"CHANGELOG.md section for {version} is empty")
+
+          out_path = pathlib.Path("bundle/release-notes.md")
+          out_path.write_text(notes + "\n", encoding="utf-8")
+          print(f"Extracted {len(notes)} bytes of notes for {version}")
+          PY
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  container-dry-run:
+    name: Verify container build (${{ matrix.platform }})
+    needs: [validate]
+    if: needs.validate.outputs.publish != 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build container image (dry-run)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: jocko:dry-run
+
+      - name: Smoke-test container image
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          ACTUAL_VERSION="$(docker run --rm jocko:dry-run --version)"
+          echo "Container binary version: ${ACTUAL_VERSION}"
+          if [ "$ACTUAL_VERSION" != "jocko ${EXPECTED_VERSION}" ]; then
+            echo "Version mismatch: got '${ACTUAL_VERSION}'" >&2
+            exit 1
+          fi
+          docker run --rm jocko:dry-run --help > /dev/null
+
+  container-publish-arch:
+    name: Build and push container (${{ matrix.platform }})
+    needs: [validate]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.publish == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI labels and annotations
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ needs.validate.outputs.image_name }}
+
+      - name: Build and push platform image by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: false
+          sbom: false
+          outputs: "\
+            type=image,name=${{ needs.validate.outputs.image_name }},\
+            push-by-digest=true,name-canonical=true,push=true"
+
+      - name: Record pushed digest
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected image digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digests"
+          printf '%s\n' "$DIGEST" > "${RUNNER_TEMP}/digests/${ARCH}.digest"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: container-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  container-publish:
+    name: Publish multi-arch container manifest
+    needs: [validate, container-publish-arch]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download platform digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: container-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract multi-arch container tags and index annotations
+        id: meta
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ needs.validate.outputs.image_name }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{raw}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE_NAME: ${{ needs.validate.outputs.image_name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          ANNOTATIONS: ${{ steps.meta.outputs.annotations }}
+        run: |
+          set -euo pipefail
+          DIGEST_DIR="${RUNNER_TEMP}/digests"
+          AMD64_DIGEST="$(tr -d '[:space:]' < "${DIGEST_DIR}/amd64.digest")"
+          ARM64_DIGEST="$(tr -d '[:space:]' < "${DIGEST_DIR}/arm64.digest")"
+
+          SOURCES=(
+            "${IMAGE_NAME}@${AMD64_DIGEST}"
+            "${IMAGE_NAME}@${ARM64_DIGEST}"
+          )
+
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              TAG_ARGS+=(--tag "$tag")
+            fi
+          done <<< "$TAGS"
+
+          if [ "${#TAG_ARGS[@]}" -eq 0 ]; then
+            echo "No container tags generated by metadata-action" >&2
+            exit 1
+          fi
+
+          ANN_ARGS=()
+          while IFS= read -r ann; do
+            if [ -n "$ann" ]; then
+              ANN_ARGS+=(--annotation "$ann")
+            fi
+          done <<< "$ANNOTATIONS"
+
+          for attempt in 1 2 3 4 5; do
+            if docker buildx imagetools create \
+              "${TAG_ARGS[@]}" "${ANN_ARGS[@]}" "${SOURCES[@]}"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Manifest create failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "Attempt ${attempt} failed; retrying in 5s..." >&2
+            sleep 5
+          done
+
+      - name: Verify published multi-arch manifest
+        env:
+          IMAGE_NAME: ${{ needs.validate.outputs.image_name }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REF="${IMAGE_NAME}:${TAG}"
+          MANIFEST_JSON="$(docker buildx imagetools inspect --raw "$REF")"
+          echo "$MANIFEST_JSON" | jq -e '
+            def has_arch($a):
+              (.manifests | map(select(
+                .platform.os == "linux" and .platform.architecture == $a
+              )) | length) >= 1;
+            has_arch("amd64") and has_arch("arm64")
+          ' > /dev/null
+          docker buildx imagetools inspect "$REF"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [validate, verify-release-assets, container-publish]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bundle
+          path: bundle
+
+      - name: Re-verify asset checksums before publishing
+        run: |
+          set -euo pipefail
+          cd bundle/assets
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(bundle/assets/jocko-*.tar.gz bundle/assets/SHA256SUMS)
+          if [ "${#ASSETS[@]}" -ne 4 ]; then
+            echo "Expected 4 release assets, found ${#ASSETS[@]}" >&2
+            exit 1
+          fi
+
+          FLAGS=(--title "Jocko ${TAG}" --notes-file bundle/release-notes.md)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease --latest=false)
+          else
+            FLAGS+=(--prerelease=false --latest)
+          fi
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "${FLAGS[@]}" -- "$TAG"
+            gh release upload --clobber -- "$TAG" "${ASSETS[@]}"
+          else
+            gh release create "${FLAGS[@]}" --verify-tag -- \
+              "$TAG" "${ASSETS[@]}"
+          fi
