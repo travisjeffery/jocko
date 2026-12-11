@@ -268,7 +268,7 @@ pub async fn dispatch_request(
         }
         ApiKey::LeaveGroup => {
             let req = LeaveGroupRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_leave_group(broker, &ctx, req);
+            let resp = groups::handle_leave_group(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -338,7 +338,7 @@ pub async fn dispatch_request(
         }
         ApiKey::ConsumerGroupHeartbeat => {
             let req = ConsumerGroupHeartbeatRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_consumer_group_heartbeat(broker, &ctx, req);
+            let resp = groups::handle_consumer_group_heartbeat(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -368,7 +368,7 @@ pub async fn dispatch_request(
         }
         ApiKey::AddPartitionsToTxn => {
             let req = AddPartitionsToTxnRequest::decode(&mut cursor, api_version)?;
-            let resp = transactions::handle_add_partitions_to_txn(broker, &ctx, req);
+            let resp = transactions::handle_add_partitions_to_txn(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -378,7 +378,7 @@ pub async fn dispatch_request(
         }
         ApiKey::AddOffsetsToTxn => {
             let req = AddOffsetsToTxnRequest::decode(&mut cursor, api_version)?;
-            let resp = transactions::handle_add_offsets_to_txn(broker, &ctx, req);
+            let resp = transactions::handle_add_offsets_to_txn(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -388,7 +388,7 @@ pub async fn dispatch_request(
         }
         ApiKey::TxnOffsetCommit => {
             let req = TxnOffsetCommitRequest::decode(&mut cursor, api_version)?;
-            let resp = transactions::handle_txn_offset_commit(broker, &ctx, req);
+            let resp = transactions::handle_txn_offset_commit(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,

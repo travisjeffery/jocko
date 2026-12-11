@@ -29,4 +29,11 @@ clean:
 build-docker:
 	docker build -t travisjeffery/jocko:$(DOCKER_TAG) .
 
-.PHONY: all build release run test lint fmt fmt-check clean build-docker
+# Brokers and Kafka clients run on a private Compose network (no published ports).
+kafka-cli-compat:
+	python3 compat/kafka-cli/run.py --build-jobs 4 $(CLI_ARGS)
+
+ducktape-compat:
+	python3 compat/ducktape/run.py --build-jobs 4 $(DUCKTAPE_ARGS)
+
+.PHONY: kafka-cli-compat ducktape-compat all build release run test lint fmt fmt-check clean build-docker

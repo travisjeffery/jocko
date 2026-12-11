@@ -51,7 +51,28 @@ pub fn handle_find_coordinator(
     ctx: &RequestContext,
     req: FindCoordinatorRequest,
 ) -> FindCoordinatorResponse {
-    let coord = broker.coordinator_broker();
+    let Some(coord) = broker.active_coordinator_broker() else {
+        if ctx.api_version >= 4 {
+            let coordinators = req
+                .coordinator_keys
+                .into_iter()
+                .map(|key| {
+                    Coordinator::default()
+                        .with_key(key)
+                        .with_node_id((-1).into())
+                        .with_error_code(ResponseError::CoordinatorNotAvailable.code())
+                })
+                .collect();
+            return FindCoordinatorResponse::default()
+                .with_throttle_time_ms(0)
+                .with_coordinators(coordinators);
+        } else {
+            return FindCoordinatorResponse::default()
+                .with_throttle_time_ms(0)
+                .with_error_code(ResponseError::CoordinatorNotAvailable.code())
+                .with_node_id((-1).into());
+        }
+    };
 
     if ctx.api_version >= 4 {
         let mut coordinators = Vec::with_capacity(req.coordinator_keys.len());
@@ -83,6 +104,11 @@ pub async fn handle_join_group(
     ctx: &RequestContext,
     req: JoinGroupRequest,
 ) -> JoinGroupResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return JoinGroupResponse::default()
+            .with_error_code(err.code())
+            .with_generation_id(-1);
+    }
     let gid = req.group_id.as_str().to_string();
     if !broker.authorize(
         &ctx.principal,
@@ -96,6 +122,7 @@ pub async fn handle_join_group(
             .with_generation_id(-1);
     }
 
+    let is_static = req.group_instance_id.is_some();
     let protocols = req
         .protocols
         .into_iter()
@@ -105,7 +132,7 @@ pub async fn handle_join_group(
     let out = broker
         .groups
         .join_group(JoinGroupRequestData {
-            group_id: gid,
+            group_id: gid.clone(),
             member_id: req.member_id.as_str().to_string(),
             group_instance_id: req.group_instance_id.map(|s| s.as_str().to_string()),
             client_id: ctx.client_id.clone(),
@@ -121,6 +148,10 @@ pub async fn handle_join_group(
             require_known_member_id: ctx.api_version >= 4,
         })
         .await;
+
+    if out.error.is_none() && (out.leader == out.member_id || is_static) {
+        broker.persist_classic_group(&gid).await;
+    }
 
     let members: Vec<JoinGroupResponseMember> = out
         .members
@@ -149,6 +180,9 @@ pub async fn handle_sync_group(
     ctx: &RequestContext,
     req: SyncGroupRequest,
 ) -> SyncGroupResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return SyncGroupResponse::default().with_error_code(err.code());
+    }
     let gid = req.group_id.as_str();
     if !broker.authorize(
         &ctx.principal,
@@ -166,6 +200,7 @@ pub async fn handle_sync_group(
         .into_iter()
         .map(|a| (a.member_id.as_str().to_string(), a.assignment))
         .collect();
+    let has_assignments = !assignments.is_empty();
 
     let out = broker
         .groups
@@ -177,6 +212,10 @@ pub async fn handle_sync_group(
             assignments,
         )
         .await;
+
+    if out.error.is_none() && has_assignments {
+        broker.persist_classic_group(gid).await;
+    }
 
     SyncGroupResponse::default()
         .with_throttle_time_ms(0)
@@ -191,6 +230,9 @@ pub fn handle_heartbeat(
     ctx: &RequestContext,
     req: HeartbeatRequest,
 ) -> HeartbeatResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return HeartbeatResponse::default().with_error_code(err.code());
+    }
     let gid = req.group_id.as_str();
     if !broker.authorize(
         &ctx.principal,
@@ -213,11 +255,14 @@ pub fn handle_heartbeat(
         .with_error_code(err_code(err))
 }
 
-pub fn handle_leave_group(
+pub async fn handle_leave_group(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
     req: LeaveGroupRequest,
 ) -> LeaveGroupResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return LeaveGroupResponse::default().with_error_code(err.code());
+    }
     let gid = req.group_id.as_str();
     if !broker.authorize(
         &ctx.principal,
@@ -242,6 +287,7 @@ pub fn handle_leave_group(
             })
             .collect();
         let (top_err, per_member) = broker.groups.leave_group(gid, &targets);
+        broker.persist_classic_group(gid).await;
         let member_resps: Vec<MemberResponse> = req
             .members
             .into_iter()
@@ -261,6 +307,7 @@ pub fn handle_leave_group(
         let (_, per_member) = broker
             .groups
             .leave_group(gid, &[(req.member_id.as_str().to_string(), None)]);
+        broker.persist_classic_group(gid).await;
         LeaveGroupResponse::default()
             .with_throttle_time_ms(0)
             .with_error_code(err_code(per_member.into_iter().next().flatten()))
@@ -273,6 +320,7 @@ pub async fn handle_offset_commit(
     req: OffsetCommitRequest,
 ) -> OffsetCommitResponse {
     let gid = req.group_id.as_str().to_string();
+    let coord_err = broker.check_is_coordinator().err();
     let authorized = broker.authorize(
         &ctx.principal,
         &ctx.client_host,
@@ -283,7 +331,9 @@ pub async fn handle_offset_commit(
 
     // Check classic or KIP-848 group validation (allow simple commits when generation_id < 0 or member empty,
     // or if this group is a KIP-848 consumer group).
-    let validation_err = if !authorized {
+    let validation_err = if let Some(err) = coord_err {
+        Some(err)
+    } else if !authorized {
         Some(ResponseError::GroupAuthorizationFailed)
     } else if broker.kip848.describe_group(&gid).is_some() {
         None
@@ -364,6 +414,26 @@ pub fn handle_offset_fetch(
     ctx: &RequestContext,
     req: OffsetFetchRequest,
 ) -> OffsetFetchResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        if ctx.api_version >= 8 {
+            let groups = req
+                .groups
+                .into_iter()
+                .map(|g| {
+                    OffsetFetchResponseGroup::default()
+                        .with_group_id(g.group_id)
+                        .with_error_code(err.code())
+                })
+                .collect();
+            return OffsetFetchResponse::default()
+                .with_throttle_time_ms(0)
+                .with_groups(groups);
+        } else {
+            return OffsetFetchResponse::default()
+                .with_throttle_time_ms(0)
+                .with_error_code(err.code());
+        }
+    }
     let meta = broker.metadata_snapshot();
 
     if ctx.api_version >= 8 {
@@ -582,6 +652,20 @@ pub fn handle_describe_groups(
     ctx: &RequestContext,
     req: DescribeGroupsRequest,
 ) -> DescribeGroupsResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        let described = req
+            .groups
+            .into_iter()
+            .map(|gid| {
+                DescribedGroup::default()
+                    .with_error_code(err.code())
+                    .with_group_id(gid)
+            })
+            .collect();
+        return DescribeGroupsResponse::default()
+            .with_throttle_time_ms(0)
+            .with_groups(described);
+    }
     let meta = broker.metadata_snapshot();
     let mut described = Vec::with_capacity(req.groups.len());
 
@@ -654,6 +738,16 @@ pub fn handle_list_groups(
     ctx: &RequestContext,
     req: ListGroupsRequest,
 ) -> ListGroupsResponse {
+    // Only the coordinator broker owns and reports cluster consumer groups so multi-broker
+    // AdminClient.listGroups() requests never receive duplicate or conflicting entries.
+    if !broker.raft.is_leader() {
+        return ListGroupsResponse::default()
+            .with_throttle_time_ms(0)
+            .with_error_code(0)
+            .with_groups(Vec::new());
+    }
+    broker.ensure_coordinator_hydrated();
+
     let states: Vec<String> = req
         .states_filter
         .iter()
@@ -691,10 +785,11 @@ pub fn handle_list_groups(
                     .with_group_type(StrBytes::from_static_str("classic")),
             );
         }
-        // Also include groups that only have durable committed offsets (Empty state).
+        // Also include groups that only have durable committed offsets (Empty state),
+        // skipping groups managed by the KIP-848 consumer group coordinator.
         let meta = broker.metadata_snapshot();
         for gid in meta.committed_offsets.keys() {
-            if seen.contains(gid) {
+            if seen.contains(gid) || broker.kip848.has_group(gid) {
                 continue;
             }
             if !states.is_empty() && !states.iter().any(|s| s.eq_ignore_ascii_case("Empty")) {
@@ -755,6 +850,20 @@ pub async fn handle_delete_groups(
     ctx: &RequestContext,
     req: DeleteGroupsRequest,
 ) -> DeleteGroupsResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        let results = req
+            .groups_names
+            .into_iter()
+            .map(|gid| {
+                DeletableGroupResult::default()
+                    .with_group_id(gid)
+                    .with_error_code(err.code())
+            })
+            .collect();
+        return DeleteGroupsResponse::default()
+            .with_throttle_time_ms(0)
+            .with_results(results);
+    }
     let mut results = Vec::with_capacity(req.groups_names.len());
     for gid in req.groups_names {
         let gid_str = gid.as_str();
@@ -777,6 +886,18 @@ pub async fn handle_delete_groups(
             .delete_group(gid_str)
             .or_else(|| broker.kip848.delete_group(gid_str));
         if err.is_none() {
+            let _ = broker
+                .raft
+                .apply(MetadataCommand::DeleteClassicGroup {
+                    group_id: gid_str.to_string(),
+                })
+                .await;
+            let _ = broker
+                .raft
+                .apply(MetadataCommand::DeleteKip848Group {
+                    group_id: gid_str.to_string(),
+                })
+                .await;
             let _ = broker
                 .raft
                 .apply(MetadataCommand::DeleteGroupOffsets {
@@ -802,6 +923,9 @@ pub async fn handle_offset_delete(
     ctx: &RequestContext,
     req: OffsetDeleteRequest,
 ) -> OffsetDeleteResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return OffsetDeleteResponse::default().with_error_code(err.code());
+    }
     let gid = req.group_id.as_str();
     if !broker.authorize(
         &ctx.principal,
@@ -813,7 +937,7 @@ pub async fn handle_offset_delete(
         return OffsetDeleteResponse::default()
             .with_error_code(ResponseError::GroupAuthorizationFailed.code());
     }
-    if !broker.groups.is_group_empty(gid) {
+    if !broker.groups.is_group_empty(gid) || !broker.kip848.is_group_empty(gid) {
         return OffsetDeleteResponse::default()
             .with_error_code(ResponseError::NonEmptyGroup.code());
     }
@@ -854,11 +978,14 @@ pub async fn handle_offset_delete(
         .with_topics(topic_resps)
 }
 
-pub fn handle_consumer_group_heartbeat(
+pub async fn handle_consumer_group_heartbeat(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
     req: ConsumerGroupHeartbeatRequest,
 ) -> ConsumerGroupHeartbeatResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return ConsumerGroupHeartbeatResponse::default().with_error_code(err.code());
+    }
     let gid = req.group_id.as_str().to_string();
     if !broker.authorize(
         &ctx.principal,
@@ -876,11 +1003,12 @@ pub fn handle_consumer_group_heartbeat(
             .map(|tp| (tp.topic_id, tp.partitions))
             .collect::<BTreeMap<Uuid, Vec<i32>>>()
     });
+    let mutates = req.member_epoch <= 0 || req.subscribed_topic_names.is_some();
 
     let topics_map = broker.topic_partitions_map();
     let out = broker.kip848.heartbeat(
         Kip848HeartbeatInput {
-            group_id: gid,
+            group_id: gid.clone(),
             member_id: req.member_id.as_str().to_string(),
             member_epoch: req.member_epoch,
             instance_id: req.instance_id.map(|s| s.as_str().to_string()),
@@ -896,6 +1024,10 @@ pub fn handle_consumer_group_heartbeat(
         },
         &topics_map,
     );
+
+    if out.error.is_none() && (mutates || out.assignment.is_some()) {
+        broker.persist_kip848_group(&gid).await;
+    }
 
     let assignment = out.assignment.map(|map| {
         let tps = map
@@ -924,6 +1056,20 @@ pub fn handle_consumer_group_describe(
     ctx: &RequestContext,
     req: ConsumerGroupDescribeRequest,
 ) -> ConsumerGroupDescribeResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        let groups = req
+            .group_ids
+            .into_iter()
+            .map(|gid| {
+                Kip848DescribedGroup::default()
+                    .with_error_code(err.code())
+                    .with_group_id(gid)
+            })
+            .collect();
+        return ConsumerGroupDescribeResponse::default()
+            .with_throttle_time_ms(0)
+            .with_groups(groups);
+    }
     let meta = broker.metadata_snapshot();
     let mut groups = Vec::with_capacity(req.group_ids.len());
 

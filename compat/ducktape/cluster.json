@@ -1,0 +1,104 @@
+{
+  "nodes": [
+    {
+      "externally_routable_ip": "ducker01",
+      "ssh_config": {
+        "host": "ducker01",
+        "hostname": "ducker01",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker02",
+      "ssh_config": {
+        "host": "ducker02",
+        "hostname": "ducker02",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker03",
+      "ssh_config": {
+        "host": "ducker03",
+        "hostname": "ducker03",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker04",
+      "ssh_config": {
+        "host": "ducker04",
+        "hostname": "ducker04",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker05",
+      "ssh_config": {
+        "host": "ducker05",
+        "hostname": "ducker05",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker06",
+      "ssh_config": {
+        "host": "ducker06",
+        "hostname": "ducker06",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker07",
+      "ssh_config": {
+        "host": "ducker07",
+        "hostname": "ducker07",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker08",
+      "ssh_config": {
+        "host": "ducker08",
+        "hostname": "ducker08",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker09",
+      "ssh_config": {
+        "host": "ducker09",
+        "hostname": "ducker09",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    },
+    {
+      "externally_routable_ip": "ducker10",
+      "ssh_config": {
+        "host": "ducker10",
+        "hostname": "ducker10",
+        "user": "root",
+        "port": 22,
+        "identityfile": "/root/.ssh/id_ed25519"
+      }
+    }
+  ]
+}

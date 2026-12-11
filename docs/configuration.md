@@ -154,7 +154,24 @@ Per-topic overrides via `CreateTopics`, `AlterConfigs`, `IncrementalAlterConfigs
 - `min.insync.replicas`, `unclean.leader.election.enable`
 - `flush.messages`, `flush.ms`
 
+### Broker version compatibility
+
+The Kafka client version is independent of the Jocko storage and Raft formats.
+These suites run one Jocko build across the cluster. The coordinator now writes
+Raft commands for group snapshots that older builds do not understand. Mixed-
+version clusters and in-place downgrades are not tested; keep a restorable
+backup before upgrading existing data directories.
+
 ## Security Setup Examples
+
+For a multi-broker SASL cluster, set `inter_broker_sasl_user` and
+`inter_broker_sasl_mechanism` in TOML, and configure that dedicated account in
+`sasl_users` on each broker. Replication does not fall back to a client account.
+Use `SASL_SSL` to protect credentials in transit. For TLS peers, certificates
+must match their advertised hosts. ACLs on mTLS use the certificate subject
+(e.g. `User:CN=systemtest`), not the bare common name. If upgrading from a
+build that used the bare CN, provision matching subject-DN ACLs, super-user
+entries and user quotas before switching brokers; SASL usernames are unchanged.
 
 ### SASL_SSL with SCRAM-SHA-256 and ACLs
 

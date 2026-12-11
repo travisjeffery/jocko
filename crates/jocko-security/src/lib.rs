@@ -11,11 +11,14 @@ pub use acl::{
 };
 pub use principal::{Principal, SecurityProtocol};
 pub use sasl::{
-    CredentialLookup, SaslError, SaslMechanism, SaslServerSession, SaslStepOutput, ScramCredential,
-    derive_scram_credential, derive_scram_from_salted_password, random_salt,
-    verify_password_against_scram,
+    CredentialLookup, SaslClientSession, SaslError, SaslMechanism, SaslServerSession,
+    SaslStepOutput, ScramCredential, derive_scram_credential, derive_scram_from_salted_password,
+    random_salt, verify_password_against_scram,
 };
-pub use tls::{TlsConfig, build_tls_acceptor, extract_peer_principal};
+pub use tls::{
+    TlsConfig, build_tls_acceptor, build_tls_connector, connect_tls, extract_peer_principal,
+    extract_principal_from_der,
+};
 
 #[cfg(test)]
 mod tests {
@@ -207,5 +210,65 @@ mod tests {
             require_client_auth: false,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn x509_principal_uses_rfc2253_subject_dn() {
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "systemtest");
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let principal = extract_principal_from_der(cert.der().as_ref()).unwrap();
+        assert_eq!(principal, Principal::user("CN=systemtest"));
+
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "Example, Inc.");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "client");
+        let cert = params.self_signed(&key_pair).unwrap();
+        assert_eq!(
+            extract_principal_from_der(cert.der().as_ref()).unwrap(),
+            Principal::user(r"CN=client,O=Example\, Inc.")
+        );
+    }
+
+    #[test]
+    fn sasl_client_session_plain_and_scram_handshake() {
+        let mut creds = CredentialLookup::default();
+        creds
+            .static_users
+            .insert("kafka".into(), "kafka-secret".into());
+
+        for mech in [
+            SaslMechanism::Plain,
+            SaslMechanism::ScramSha256,
+            SaslMechanism::ScramSha512,
+        ] {
+            let mut client = SaslClientSession::new(mech, "kafka".into(), "kafka-secret".into());
+            let mut server = SaslServerSession::new(mech);
+            let mut msg = Some(client.initial_response().unwrap());
+            let mut authed = None;
+            while let Some(cbytes) = msg {
+                match server.step(&cbytes, &creds).unwrap() {
+                    SaslStepOutput::Continue(challenge) => {
+                        msg = client.step(&challenge).unwrap();
+                    }
+                    SaslStepOutput::Complete {
+                        principal,
+                        final_response,
+                    } => {
+                        assert_eq!(client.step(&final_response).unwrap(), None);
+                        authed = Some(principal);
+                        msg = None;
+                    }
+                }
+            }
+            assert_eq!(authed, Some(Principal::user("kafka")));
+        }
     }
 }

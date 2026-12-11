@@ -49,6 +49,12 @@ pub async fn handle_init_producer_id(
     req: InitProducerIdRequest,
 ) -> InitProducerIdResponse {
     if let Some(ref txn_id) = req.transactional_id {
+        if let Err(err) = broker.check_is_coordinator() {
+            return InitProducerIdResponse::default()
+                .with_error_code(err.code())
+                .with_producer_id((-1).into())
+                .with_producer_epoch(-1);
+        }
         let tid = txn_id.as_str();
         if !broker.authorize(
             &ctx.principal,
@@ -85,6 +91,7 @@ pub async fn handle_init_producer_id(
                 if let Some(abort_plan) = res.fenced_abort_plan {
                     broker.execute_end_txn_plan(abort_plan).await;
                 }
+                broker.persist_transaction(tid).await;
                 InitProducerIdResponse::default()
                     .with_throttle_time_ms(0)
                     .with_error_code(0)
@@ -112,12 +119,18 @@ pub async fn handle_init_producer_id(
     }
 }
 
-pub fn handle_add_partitions_to_txn(
+pub async fn handle_add_partitions_to_txn(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
     req: AddPartitionsToTxnRequest,
 ) -> AddPartitionsToTxnResponse {
+    let coord_err = broker.check_is_coordinator().err();
     if ctx.api_version >= 4 {
+        if let Some(err) = coord_err {
+            return AddPartitionsToTxnResponse::default()
+                .with_throttle_time_ms(0)
+                .with_error_code(err.code());
+        }
         let mut results_by_txn = Vec::with_capacity(req.transactions.len());
         for txn in req.transactions {
             let tid = txn.transactional_id.as_str();
@@ -145,6 +158,9 @@ pub fn handle_add_partitions_to_txn(
                     txn.verify_only,
                 )
             };
+            if status.is_ok() && !txn.verify_only {
+                broker.persist_transaction(tid).await;
+            }
             let code = status.err().map(|e| e.code()).unwrap_or(0);
             let topic_results = txn
                 .topics
@@ -189,7 +205,9 @@ pub fn handle_add_partitions_to_txn(
                 all_tps.push((t.name.as_str().to_string(), p));
             }
         }
-        let status = if !auth_ok {
+        let status = if let Some(err) = coord_err {
+            Err(err)
+        } else if !auth_ok {
             Err(ResponseError::TransactionalIdAuthorizationFailed)
         } else {
             broker.txns.add_partitions_to_txn(
@@ -200,6 +218,9 @@ pub fn handle_add_partitions_to_txn(
                 false,
             )
         };
+        if status.is_ok() {
+            broker.persist_transaction(tid).await;
+        }
         let code = status.err().map(|e| e.code()).unwrap_or(0);
         let topic_results = req
             .v3_and_below_topics
@@ -226,11 +247,14 @@ pub fn handle_add_partitions_to_txn(
     }
 }
 
-pub fn handle_add_offsets_to_txn(
+pub async fn handle_add_offsets_to_txn(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
     req: AddOffsetsToTxnRequest,
 ) -> AddOffsetsToTxnResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return AddOffsetsToTxnResponse::default().with_error_code(err.code());
+    }
     let tid = req.transactional_id.as_str();
     if !broker.authorize(
         &ctx.principal,
@@ -242,27 +266,27 @@ pub fn handle_add_offsets_to_txn(
         return AddOffsetsToTxnResponse::default()
             .with_error_code(ResponseError::TransactionalIdAuthorizationFailed.code());
     }
-    let code = broker
-        .txns
-        .add_offsets_to_txn(
-            tid,
-            req.producer_id.0,
-            req.producer_epoch,
-            req.group_id.as_str(),
-        )
-        .err()
-        .map(|e| e.code())
-        .unwrap_or(0);
+    let res = broker.txns.add_offsets_to_txn(
+        tid,
+        req.producer_id.0,
+        req.producer_epoch,
+        req.group_id.as_str(),
+    );
+    if res.is_ok() {
+        broker.persist_transaction(tid).await;
+    }
+    let code = res.err().map(|e| e.code()).unwrap_or(0);
     AddOffsetsToTxnResponse::default()
         .with_throttle_time_ms(0)
         .with_error_code(code)
 }
 
-pub fn handle_txn_offset_commit(
+pub async fn handle_txn_offset_commit(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
     req: TxnOffsetCommitRequest,
 ) -> TxnOffsetCommitResponse {
+    let coord_err = broker.check_is_coordinator().err();
     let tid = req.transactional_id.as_str();
     let gid = req.group_id.as_str();
     let auth_ok = broker.authorize(
@@ -296,15 +320,19 @@ pub fn handle_txn_offset_commit(
         }
     }
 
-    let code = if !auth_ok {
+    let code = if let Some(err) = coord_err {
+        err.code()
+    } else if !auth_ok {
         ResponseError::GroupAuthorizationFailed.code()
     } else {
-        broker
-            .txns
-            .stage_txn_offsets(tid, gid, req.producer_id.0, req.producer_epoch, staged)
-            .err()
-            .map(|e| e.code())
-            .unwrap_or(0)
+        let res =
+            broker
+                .txns
+                .stage_txn_offsets(tid, gid, req.producer_id.0, req.producer_epoch, staged);
+        if res.is_ok() {
+            broker.persist_transaction(tid).await;
+        }
+        res.err().map(|e| e.code()).unwrap_or(0)
     };
 
     let topics = req
@@ -336,6 +364,12 @@ pub async fn handle_end_txn(
     ctx: &RequestContext,
     req: EndTxnRequest,
 ) -> EndTxnResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        return EndTxnResponse::default()
+            .with_error_code(err.code())
+            .with_producer_id(req.producer_id)
+            .with_producer_epoch(req.producer_epoch);
+    }
     let tid = req.transactional_id.as_str();
     if !broker.authorize(
         &ctx.principal,
@@ -353,6 +387,7 @@ pub async fn handle_end_txn(
         .begin_end_txn(tid, req.producer_id.0, req.producer_epoch, req.committed)
     {
         Ok(Some(plan)) => {
+            broker.persist_transaction(tid).await;
             broker.execute_end_txn_plan(plan).await;
             EndTxnResponse::default()
                 .with_throttle_time_ms(0)
@@ -360,11 +395,14 @@ pub async fn handle_end_txn(
                 .with_producer_id(req.producer_id)
                 .with_producer_epoch(req.producer_epoch)
         }
-        Ok(None) => EndTxnResponse::default()
-            .with_throttle_time_ms(0)
-            .with_error_code(0)
-            .with_producer_id(req.producer_id)
-            .with_producer_epoch(req.producer_epoch),
+        Ok(None) => {
+            broker.persist_transaction(tid).await;
+            EndTxnResponse::default()
+                .with_throttle_time_ms(0)
+                .with_error_code(0)
+                .with_producer_id(req.producer_id)
+                .with_producer_epoch(req.producer_epoch)
+        }
         Err(e) => EndTxnResponse::default()
             .with_throttle_time_ms(0)
             .with_error_code(e.code())
@@ -452,7 +490,7 @@ pub fn handle_describe_producers(
                     None => PartitionResponse::default()
                         .with_partition_index(pid)
                         .with_error_code(ResponseError::UnknownTopicOrPartition.code()),
-                    Some(pmeta) if pmeta.leader != my_id => PartitionResponse::default()
+                    Some(pmeta) if !pmeta.replicas.contains(&my_id) => PartitionResponse::default()
                         .with_partition_index(pid)
                         .with_error_code(ResponseError::NotLeaderOrFollower.code()),
                     Some(_) => match broker.open_or_get_log(tname, pid) {
@@ -497,6 +535,20 @@ pub fn handle_describe_transactions(
     _ctx: &RequestContext,
     req: DescribeTransactionsRequest,
 ) -> DescribeTransactionsResponse {
+    if let Err(err) = broker.check_is_coordinator() {
+        let states = req
+            .transactional_ids
+            .into_iter()
+            .map(|tid| {
+                DescTxnState::default()
+                    .with_error_code(err.code())
+                    .with_transactional_id(tid)
+            })
+            .collect();
+        return DescribeTransactionsResponse::default()
+            .with_throttle_time_ms(0)
+            .with_transaction_states(states);
+    }
     let states = req
         .transactional_ids
         .into_iter()
@@ -540,6 +592,13 @@ pub fn handle_list_transactions(
     _ctx: &RequestContext,
     req: ListTransactionsRequest,
 ) -> ListTransactionsResponse {
+    if !broker.raft.is_leader() {
+        return ListTransactionsResponse::default()
+            .with_throttle_time_ms(0)
+            .with_error_code(0)
+            .with_transaction_states(Vec::new());
+    }
+    broker.ensure_coordinator_hydrated();
     let state_filters: Vec<String> = req
         .state_filters
         .iter()

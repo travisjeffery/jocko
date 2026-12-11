@@ -1,0 +1,64 @@
+---
+name: jocko-compat-ducktape
+
+x-worker: &worker
+  image: ${JOCKO_DUCKTAPE_IMAGE:-jocko-compat-ducktape:latest}
+  pull_policy: never
+  healthcheck:
+    test: ["CMD", "test", "-s", "/etc/ssh/ssh_host_ed25519_key.pub"]
+    interval: 1s
+    timeout: 3s
+    retries: 30
+
+services:
+  driver:
+    image: ${JOCKO_DUCKTAPE_IMAGE:-jocko-compat-ducktape:latest}
+    pull_policy: never
+    hostname: ducker-driver
+    command: ["sh", "-c", "sleep infinity"]
+    depends_on:
+      - ducker01
+      - ducker02
+      - ducker03
+      - ducker04
+      - ducker05
+      - ducker06
+      - ducker07
+      - ducker08
+      - ducker09
+      - ducker10
+
+  ducker01:
+    <<: *worker
+    hostname: ducker01
+  ducker02:
+    <<: *worker
+    hostname: ducker02
+  ducker03:
+    <<: *worker
+    hostname: ducker03
+  ducker04:
+    <<: *worker
+    hostname: ducker04
+  ducker05:
+    <<: *worker
+    hostname: ducker05
+  ducker06:
+    <<: *worker
+    hostname: ducker06
+  ducker07:
+    <<: *worker
+    hostname: ducker07
+  ducker08:
+    <<: *worker
+    hostname: ducker08
+  ducker09:
+    <<: *worker
+    hostname: ducker09
+  ducker10:
+    <<: *worker
+    hostname: ducker10
+
+networks:
+  default:
+    internal: true

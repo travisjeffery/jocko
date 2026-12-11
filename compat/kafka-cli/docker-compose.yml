@@ -1,0 +1,79 @@
+---
+name: jocko-compat-cli
+
+x-broker: &broker
+  image: ${JOCKO_COMPAT_IMAGE:-jocko-compat-jocko:latest}
+  pull_policy: never
+  environment:
+    JOCKO_DATA_DIR: /var/lib/jocko
+    JOCKO_BROKER_ADDR: 0.0.0.0:9092
+    JOCKO_RAFT_ADDR: 0.0.0.0:9093
+    JOCKO_METRICS_ADDR: 0.0.0.0:9095
+    JOCKO_LOG_LEVEL: ${JOCKO_LOG_LEVEL:-warn}
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://127.0.0.1:9095/readyz"]
+    interval: 1s
+    timeout: 3s
+    retries: 30
+
+services:
+  jocko-1:
+    <<: *broker
+    command:
+      - broker
+      - --id=1
+      - --advertised-addr=jocko-1:9092
+      - --advertised-raft-addr=jocko-1:9093
+      - --bootstrap
+    volumes:
+      - node1:/var/lib/jocko
+
+  jocko-2:
+    <<: *broker
+    depends_on:
+      jocko-1:
+        condition: service_healthy
+    command:
+      - broker
+      - --id=2
+      - --advertised-addr=jocko-2:9092
+      - --advertised-raft-addr=jocko-2:9093
+      - --join=jocko-1:9093
+    volumes:
+      - node2:/var/lib/jocko
+
+  jocko-3:
+    <<: *broker
+    depends_on:
+      jocko-2:
+        condition: service_healthy
+    command:
+      - broker
+      - --id=3
+      - --advertised-addr=jocko-3:9092
+      - --advertised-raft-addr=jocko-3:9093
+      - --join=jocko-1:9093
+    volumes:
+      - node3:/var/lib/jocko
+
+  kafka-tools:
+    # yamllint disable-line rule:line-length
+    image: docker.io/apache/kafka:4.0.2@sha256:836cafdad9f4825880d7cf1d5a21202915ae2527bd0ef1c3600c526ed7814d1f
+    depends_on:
+      jocko-3:
+        condition: service_healthy
+    # Avoid anonymous volumes declared by the upstream image.
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+      - /var/lib/kafka/data
+    entrypoint: ["sh", "-c", "sleep infinity"]
+
+volumes:
+  node1:
+  node2:
+  node3:
+
+networks:
+  default:
+    internal: true

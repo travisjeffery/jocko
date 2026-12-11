@@ -57,6 +57,32 @@ pub struct Kip848GroupDesc {
     pub members: Vec<Kip848MemberDesc>,
 }
 
+/// Serializable-friendly snapshot of a KIP-848 member for Raft replication across failover.
+#[derive(Debug, Clone)]
+pub struct Kip848MemberStateSnapshot {
+    pub member_id: String,
+    pub instance_id: Option<String>,
+    pub rack_id: Option<String>,
+    pub member_epoch: i32,
+    pub client_id: String,
+    pub client_host: String,
+    pub rebalance_timeout_ms: i32,
+    pub subscribed_topics: Vec<String>,
+    pub current_assignment: BTreeMap<Uuid, Vec<i32>>,
+    pub target_assignment: BTreeMap<Uuid, Vec<i32>>,
+}
+
+/// Serializable-friendly snapshot of a KIP-848 consumer group for Raft replication across failover.
+#[derive(Debug, Clone)]
+pub struct Kip848GroupStateSnapshot {
+    pub group_id: String,
+    pub group_epoch: i32,
+    pub assignment_epoch: i32,
+    pub assignor_name: String,
+    pub members: Vec<Kip848MemberStateSnapshot>,
+    pub static_members: BTreeMap<String, String>,
+}
+
 struct Kip848Member {
     member_id: String,
     instance_id: Option<String>,
@@ -281,7 +307,10 @@ impl Kip848Coordinator {
         // Leave group (`member_epoch == -1` or `-2` for static member temporary leave).
         if req.member_epoch < 0 {
             if let Some(removed) = group.members.remove(&req.member_id) {
-                if let Some(inst) = removed.instance_id {
+                if let Some(inst) = removed.instance_id
+                    && group.static_members.get(&inst).map(String::as_str)
+                        == Some(req.member_id.as_str())
+                {
                     group.static_members.remove(&inst);
                 }
                 group.recompute_target_assignments(topic_partitions);
@@ -290,7 +319,7 @@ impl Kip848Coordinator {
                 error: None,
                 error_message: None,
                 member_id: req.member_id,
-                member_epoch: -1,
+                member_epoch: req.member_epoch,
                 heartbeat_interval_ms: self.heartbeat_interval_ms,
                 assignment: None,
             };
@@ -303,11 +332,21 @@ impl Kip848Coordinator {
             } else {
                 req.member_id.clone()
             };
-            if let Some(ref inst) = req.instance_id
-                && let Some(old_mid) = group.static_members.insert(inst.clone(), member_id.clone())
-                && old_mid != member_id
-            {
-                group.members.remove(&old_mid);
+            // KIP-848 static membership: while an instance_id is held by an active member,
+            // a conflicting new member joining with member_epoch == 0 MUST be rejected with
+            // UNRELEASED_INSTANCE_ID (fatal for the newcomer; existing member stays active).
+            if let Some(ref inst) = req.instance_id {
+                if let Some(existing_mid) = group.static_members.get(inst)
+                    && existing_mid != &member_id
+                    && group.members.contains_key(existing_mid)
+                {
+                    return Self::err(
+                        ResponseError::UnreleasedInstanceId,
+                        "instance id is already in use by an active member",
+                        member_id,
+                    );
+                }
+                group.static_members.insert(inst.clone(), member_id.clone());
             }
             let subs: BTreeSet<String> = req
                 .subscribed_topic_names
@@ -342,16 +381,10 @@ impl Kip848Coordinator {
             };
         }
 
-        // Regular heartbeat (member_epoch > 0)
-        let Some(member) = group.members.get_mut(&req.member_id) else {
-            return Self::err(
-                ResponseError::UnknownMemberId,
-                "unknown KIP-848 member",
-                req.member_id,
-            );
-        };
+        // Regular heartbeat (member_epoch > 0): check static fencing before unknown-member lookup.
         if let Some(ref inst) = req.instance_id
-            && group.static_members.get(inst).map(String::as_str) != Some(req.member_id.as_str())
+            && let Some(active_mid) = group.static_members.get(inst)
+            && active_mid != &req.member_id
         {
             return Self::err(
                 ResponseError::FencedInstanceId,
@@ -359,6 +392,13 @@ impl Kip848Coordinator {
                 req.member_id,
             );
         }
+        let Some(member) = group.members.get_mut(&req.member_id) else {
+            return Self::err(
+                ResponseError::UnknownMemberId,
+                "unknown KIP-848 member",
+                req.member_id,
+            );
+        };
         if req.member_epoch != member.member_epoch && req.member_epoch != group.group_epoch {
             return Self::err(
                 ResponseError::FencedMemberEpoch,
@@ -431,6 +471,17 @@ impl Kip848Coordinator {
             .collect()
     }
 
+    pub fn has_group(&self, group_id: &str) -> bool {
+        self.groups.lock().contains_key(group_id)
+    }
+
+    pub fn is_group_empty(&self, group_id: &str) -> bool {
+        let map = self.groups.lock();
+        map.get(group_id)
+            .map(|g| g.members.is_empty())
+            .unwrap_or(true)
+    }
+
     pub fn delete_group(&self, group_id: &str) -> Option<ResponseError> {
         let mut map = self.groups.lock();
         match map.get(group_id) {
@@ -443,9 +494,81 @@ impl Kip848Coordinator {
         }
     }
 
-    pub fn expire_sessions(&self, topic_partitions: &HashMap<String, (Uuid, i32)>) {
+    pub fn snapshot_group(&self, group_id: &str) -> Option<Kip848GroupStateSnapshot> {
+        let map = self.groups.lock();
+        let g = map.get(group_id)?;
+        Some(Kip848GroupStateSnapshot {
+            group_id: g.group_id.clone(),
+            group_epoch: g.group_epoch,
+            assignment_epoch: g.assignment_epoch,
+            assignor_name: g.assignor_name.clone(),
+            members: g
+                .members
+                .values()
+                .map(|m| Kip848MemberStateSnapshot {
+                    member_id: m.member_id.clone(),
+                    instance_id: m.instance_id.clone(),
+                    rack_id: m.rack_id.clone(),
+                    member_epoch: m.member_epoch,
+                    client_id: m.client_id.clone(),
+                    client_host: m.client_host.clone(),
+                    rebalance_timeout_ms: m.rebalance_timeout_ms,
+                    subscribed_topics: m.subscribed_topics.iter().cloned().collect(),
+                    current_assignment: m.current_assignment.clone(),
+                    target_assignment: m.target_assignment.clone(),
+                })
+                .collect(),
+            static_members: g
+                .static_members
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
+    }
+
+    /// Replace all in-memory KIP-848 group state from Raft snapshots (used on startup/failover).
+    pub fn replace_all(&self, snapshots: Vec<Kip848GroupStateSnapshot>) {
         let now = Instant::now();
         let mut map = self.groups.lock();
+        map.clear();
+        for snap in snapshots {
+            let mut members = BTreeMap::new();
+            for m in snap.members {
+                members.insert(
+                    m.member_id.clone(),
+                    Kip848Member {
+                        member_id: m.member_id,
+                        instance_id: m.instance_id,
+                        rack_id: m.rack_id,
+                        member_epoch: m.member_epoch,
+                        client_id: m.client_id,
+                        client_host: m.client_host,
+                        rebalance_timeout_ms: m.rebalance_timeout_ms,
+                        subscribed_topics: m.subscribed_topics.into_iter().collect(),
+                        current_assignment: m.current_assignment,
+                        target_assignment: m.target_assignment,
+                        last_heartbeat: now,
+                    },
+                );
+            }
+            map.insert(
+                snap.group_id.clone(),
+                Kip848Group {
+                    group_id: snap.group_id,
+                    group_epoch: snap.group_epoch,
+                    assignment_epoch: snap.assignment_epoch,
+                    assignor_name: snap.assignor_name,
+                    members,
+                    static_members: snap.static_members.into_iter().collect(),
+                },
+            );
+        }
+    }
+
+    pub fn expire_sessions(&self, topic_partitions: &HashMap<String, (Uuid, i32)>) -> Vec<String> {
+        let now = Instant::now();
+        let mut map = self.groups.lock();
+        let mut changed = Vec::new();
         for g in map.values_mut() {
             let expired: Vec<String> = g
                 .members
@@ -457,13 +580,16 @@ impl Kip848Coordinator {
                 for id in expired {
                     if let Some(m) = g.members.remove(&id)
                         && let Some(inst) = m.instance_id
+                        && g.static_members.get(&inst).map(String::as_str) == Some(id.as_str())
                     {
                         g.static_members.remove(&inst);
                     }
                 }
                 g.recompute_target_assignments(topic_partitions);
+                changed.push(g.group_id.clone());
             }
         }
+        changed
     }
 
     fn err(error: ResponseError, msg: &str, member_id: String) -> Kip848HeartbeatOutput {

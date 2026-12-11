@@ -10,6 +10,14 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  kafka-cli-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Apache Kafka CLI and verifiable clients against three brokers
+        run: make kafka-cli-compat
+
   build-and-test:
     runs-on: ubuntu-latest
     steps:

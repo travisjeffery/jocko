@@ -189,12 +189,12 @@ impl PartitionLog {
         }
     }
 
-    /// Advance the partition high watermark (capped at LEO) and wake waiting fetchers.
+    /// Advance the partition high watermark monotonically (capped at LEO) and wake waiting fetchers.
     pub fn set_high_watermark(&self, hw: i64) {
         let mut g = self.inner.write();
         let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
         let clamped = hw.clamp(g.log_start_offset, leo);
-        if clamped != g.high_watermark {
+        if clamped > g.high_watermark {
             g.high_watermark = clamped;
             drop(g);
             self.append_notify.notify_waiters();
@@ -417,7 +417,10 @@ impl PartitionLog {
         }
 
         let new_leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
-        g.high_watermark = leader_hw.clamp(g.log_start_offset, new_leo);
+        let clamped_hw = leader_hw.clamp(g.log_start_offset, new_leo);
+        if clamped_hw > g.high_watermark {
+            g.high_watermark = clamped_hw;
+        }
         g.producer_state.persist(&g.dir)?;
         drop(g);
         self.append_notify.notify_waiters();

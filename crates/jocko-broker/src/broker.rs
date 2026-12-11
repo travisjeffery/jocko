@@ -6,14 +6,21 @@ use crate::replication::{run_follower_fetcher, send_write_txn_markers};
 use crate::server::serve_kafka_listener;
 use anyhow::{Context, Result};
 use dashmap::DashMap;
-use jocko_coordinator::{EndTxnPlan, GroupCoordinator, Kip848Coordinator, TransactionCoordinator};
+use jocko_coordinator::{
+    ClassicGroupMemberStateSnapshot, ClassicGroupStateSnapshot, EndTxnPlan, GroupCoordinator,
+    GroupState, Kip848Coordinator, Kip848GroupStateSnapshot, Kip848MemberStateSnapshot,
+    StagedTxnOffset, TransactionCoordinator, TransactionMetadata, TxnState,
+};
 use jocko_raft::{
-    AclRecord, BrokerRegistration, ClusterMetadata, CommittedOffsetRecord, MetadataCommand,
+    AclRecord, BrokerRegistration, ClassicGroupMemberRecord, ClassicGroupRecord, ClusterMetadata,
+    CommittedOffsetRecord, Kip848GroupRecord, Kip848MemberRecord, MetadataCommand,
     MetadataResponse, PartitionMetadata, RaftController, RaftControllerConfig, TopicMetadata,
+    TransactionRecord,
 };
 use jocko_security::{
     AclBinding, AclOperation, AclPermissionType, Authorizer, CredentialLookup, PatternType,
     Principal, ResourceType, SaslMechanism, ScramCredential, build_tls_acceptor,
+    build_tls_connector,
 };
 use jocko_storage::{LogConfig, PartitionLog, now_epoch_ms, partition_dir};
 use kafka_protocol::error::ResponseError;
@@ -29,6 +36,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
+use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -57,9 +65,15 @@ pub struct BrokerState {
     pub quotas: QuotaManager,
     pub fetch_sessions: FetchSessionCache,
     pub metrics: BrokerMetrics,
+    /// Optional TLS client connector for inter-broker replication & control RPCs.
+    pub tls_connector: Option<TlsConnector>,
     /// On partition leader: `(topic, partition) -> (follower_broker_id -> FollowerProgress)`.
     pub replica_progress: DashMap<(String, i32), HashMap<i32, FollowerProgress>>,
     fetchers: Mutex<HashMap<(String, i32), ActiveFetcher>>,
+    /// Raft term for which this broker last hydrated coordinator state from `ClusterMetadata`.
+    hydrated_coordinator_term: Mutex<u64>,
+    /// Serializes async ISR/reassignment metadata updates to avoid lost concurrent updates.
+    partition_update_lock: tokio::sync::Mutex<()>,
 }
 
 impl BrokerState {
@@ -134,8 +148,21 @@ impl BrokerState {
                     }
                 }
 
-                if part.leader != my_id
-                    && part.leader >= 0
+                if part.leader == my_id {
+                    // Seed grace-period progress entries for ISR followers so check_isr_shrink
+                    // waits `replica_lag_time_max_ms` after leadership election/restart.
+                    let now = now_epoch_ms();
+                    let mut pmap = self.replica_progress.entry(key.clone()).or_default();
+                    pmap.retain(|id, _| part.replicas.contains(id));
+                    for &rid in &part.isr {
+                        if rid != my_id {
+                            pmap.entry(rid).or_insert(FollowerProgress {
+                                log_end_offset: -1,
+                                last_caught_up_ms: now,
+                            });
+                        }
+                    }
+                } else if part.leader >= 0
                     && let Some(leader_broker) = meta.brokers.get(&part.leader)
                 {
                     let addr = format!("{}:{}", leader_broker.host, leader_broker.port);
@@ -214,7 +241,8 @@ impl BrokerState {
             .set(if self.raft.is_leader() { 1 } else { 0 });
     }
 
-    /// Record a follower's fetch offset on the partition leader, advancing HW and expanding ISR.
+    /// Record a follower's fetch offset on the partition leader, advancing HW, expanding ISR,
+    /// and finalizing any ongoing two-phase partition reassignment once target replicas catch up.
     pub fn record_follower_fetch(
         self: &Arc<Self>,
         topic: &str,
@@ -228,7 +256,7 @@ impl BrokerState {
         {
             let mut map = self.replica_progress.entry(key.clone()).or_default();
             let entry = map.entry(follower_id).or_insert(FollowerProgress {
-                log_end_offset: 0,
+                log_end_offset: -1,
                 last_caught_up_ms: now,
             });
             entry.log_end_offset = fetch_offset;
@@ -237,7 +265,8 @@ impl BrokerState {
             }
         }
 
-        // Compute new HW = min(LEO of all replicas currently in ISR).
+        // Compute new HW = min(LEO of all replicas currently in ISR), only once every other
+        // ISR replica has reported its LEO since this broker became leader.
         let part_meta = self.raft.with_metadata(|m| {
             m.topics
                 .get(topic)
@@ -249,55 +278,153 @@ impl BrokerState {
             return;
         }
 
+        let mut all_isr_reported = true;
         let mut min_isr_leo = leader_leo;
         if let Some(progress_map) = self.replica_progress.get(&key) {
             for &isr_id in &part.isr {
                 if isr_id == self.config.broker_id {
                     continue;
                 }
-                let f_leo = progress_map
-                    .get(&isr_id)
-                    .map(|p| p.log_end_offset)
-                    .unwrap_or(0);
-                min_isr_leo = min_isr_leo.min(f_leo);
+                match progress_map.get(&isr_id) {
+                    Some(p) if p.log_end_offset >= 0 => {
+                        min_isr_leo = min_isr_leo.min(p.log_end_offset);
+                    }
+                    _ => {
+                        all_isr_reported = false;
+                        break;
+                    }
+                }
             }
         } else if part.isr.len() > 1 {
-            min_isr_leo = 0;
+            all_isr_reported = false;
         }
 
-        if let Some(log) = self.logs.get(&key) {
-            log.set_high_watermark(min_isr_leo);
-        }
+        let current_hw = if let Some(log) = self.logs.get(&key) {
+            if all_isr_reported {
+                log.set_high_watermark(min_isr_leo);
+            }
+            log.high_watermark()
+        } else {
+            0
+        };
 
-        // Expand ISR if this follower caught up to HW/LEO and wasn't in ISR.
-        if part.replicas.contains(&follower_id)
+        // Expand ISR if this follower caught up to current HW and wasn't in ISR.
+        let should_add_to_isr = part.replicas.contains(&follower_id)
             && !part.isr.contains(&follower_id)
-            && fetch_offset >= min_isr_leo
-        {
-            let mut new_isr = part.isr.clone();
-            new_isr.push(follower_id);
-            let mut new_offline = part.offline_replicas.clone();
-            new_offline.retain(|&id| id != follower_id);
+            && fetch_offset >= current_hw;
+
+        // Check if an ongoing two-phase reassignment can complete once this follower is in ISR.
+        let has_reassignment =
+            !part.adding_replicas.is_empty() || !part.removing_replicas.is_empty();
+        let can_complete_reassignment = has_reassignment && {
+            let target_replicas: Vec<i32> = part
+                .replicas
+                .iter()
+                .copied()
+                .filter(|r| !part.removing_replicas.contains(r))
+                .collect();
+            !target_replicas.is_empty()
+                && target_replicas
+                    .iter()
+                    .all(|r| part.isr.contains(r) || (should_add_to_isr && *r == follower_id))
+        };
+
+        if should_add_to_isr || can_complete_reassignment {
             let broker = Arc::clone(self);
             let t_name = topic.to_string();
-            let p_clone = part.clone();
             tokio::spawn(async move {
-                let _ = broker
-                    .raft
-                    .apply(MetadataCommand::UpdatePartitionState {
-                        topic: t_name,
+                broker
+                    .apply_isr_or_reassignment_update(
+                        &t_name,
                         partition,
-                        leader: p_clone.leader,
-                        leader_epoch: p_clone.leader_epoch,
-                        replicas: p_clone.replicas,
-                        isr: new_isr,
-                        offline_replicas: new_offline,
-                        adding_replicas: p_clone.adding_replicas,
-                        removing_replicas: p_clone.removing_replicas,
-                    })
+                        if should_add_to_isr {
+                            Some(follower_id)
+                        } else {
+                            None
+                        },
+                    )
                     .await;
             });
         }
+    }
+
+    async fn apply_isr_or_reassignment_update(
+        self: &Arc<Self>,
+        topic: &str,
+        partition: i32,
+        add_isr_replica: Option<i32>,
+    ) {
+        let _guard = self.partition_update_lock.lock().await;
+        let part_opt = self.raft.with_metadata(|m| {
+            m.topics
+                .get(topic)
+                .and_then(|t| t.partitions.get(&partition))
+                .cloned()
+        });
+        let Some(part) = part_opt else { return };
+
+        let mut new_isr = part.isr.clone();
+        let mut new_offline = part.offline_replicas.clone();
+        let mut changed = false;
+
+        if let Some(fid) = add_isr_replica
+            && part.replicas.contains(&fid)
+            && !new_isr.contains(&fid)
+        {
+            new_isr.push(fid);
+            new_offline.retain(|&id| id != fid);
+            changed = true;
+        }
+
+        let mut new_leader = part.leader;
+        let mut new_epoch = part.leader_epoch;
+        let mut new_replicas = part.replicas.clone();
+        let mut new_adding = part.adding_replicas.clone();
+        let mut new_removing = part.removing_replicas.clone();
+
+        if !part.adding_replicas.is_empty() || !part.removing_replicas.is_empty() {
+            let target_replicas: Vec<i32> = part
+                .replicas
+                .iter()
+                .copied()
+                .filter(|r| !part.removing_replicas.contains(r))
+                .collect();
+            if !target_replicas.is_empty() && target_replicas.iter().all(|r| new_isr.contains(r)) {
+                new_leader = if target_replicas.contains(&part.leader) {
+                    part.leader
+                } else {
+                    target_replicas[0]
+                };
+                if new_leader != part.leader {
+                    new_epoch = part.leader_epoch + 1;
+                }
+                new_replicas = target_replicas.clone();
+                new_isr.retain(|r| target_replicas.contains(r));
+                new_offline.retain(|r| target_replicas.contains(r));
+                new_adding.clear();
+                new_removing.clear();
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return;
+        }
+
+        let _ = self
+            .raft
+            .apply(MetadataCommand::UpdatePartitionState {
+                topic: topic.to_string(),
+                partition,
+                leader: new_leader,
+                leader_epoch: new_epoch,
+                replicas: new_replicas,
+                isr: new_isr,
+                offline_replicas: new_offline,
+                adding_replicas: new_adding,
+                removing_replicas: new_removing,
+            })
+            .await;
     }
 
     /// Create a topic with rack-aware round-robin replica assignment (or explicit assignments) via Raft.
@@ -458,69 +585,99 @@ impl BrokerState {
     }
 
     /// Execute an `EndTxnPlan` by writing COMMIT/ABORT control markers to every participating
-    /// partition (locally or via inter-broker `WriteTxnMarkers`) and committing staged offsets.
+    /// partition (locally or via inter-broker `WriteTxnMarkers` with leader-failover retries)
+    /// and committing staged offsets.
     pub async fn execute_end_txn_plan(self: &Arc<Self>, plan: EndTxnPlan) {
-        let meta = self.raft.metadata();
         let my_id = self.config.broker_id;
+        let mut remaining: HashSet<(String, i32)> = plan.partitions.iter().cloned().collect();
 
-        // Group partitions by leader broker.
-        let mut by_leader: HashMap<i32, Vec<(String, i32)>> = HashMap::new();
-        for (topic, pid) in &plan.partitions {
-            let leader = meta
-                .topics
-                .get(topic)
-                .and_then(|t| t.partitions.get(pid))
-                .map(|p| p.leader)
-                .unwrap_or(my_id);
-            by_leader
-                .entry(leader)
-                .or_default()
-                .push((topic.clone(), *pid));
-        }
+        for attempt in 0..20 {
+            if remaining.is_empty() {
+                break;
+            }
+            let meta = self.raft.metadata();
+            let mut by_leader: HashMap<i32, Vec<(String, i32)>> = HashMap::new();
+            for (topic, pid) in &remaining {
+                if let Some(pmeta) = meta.topics.get(topic).and_then(|t| t.partitions.get(pid)) {
+                    by_leader
+                        .entry(pmeta.leader)
+                        .or_default()
+                        .push((topic.clone(), *pid));
+                } else {
+                    // Topic/partition deleted; no marker needed.
+                }
+            }
+            // Drop any partitions whose topic no longer exists.
+            remaining.retain(|(t, p)| {
+                meta.topics
+                    .get(t)
+                    .and_then(|tm| tm.partitions.get(p))
+                    .is_some()
+            });
 
-        for (leader_id, parts) in by_leader {
-            if leader_id == my_id {
-                for (topic, pid) in parts {
-                    let (leader_epoch, is_single_isr) = meta
-                        .topics
-                        .get(&topic)
-                        .and_then(|t| t.partitions.get(&pid))
-                        .map(|p| (p.leader_epoch, p.isr.len() <= 1))
-                        .unwrap_or((0, true));
-                    if let Ok(log) = self.open_or_get_log(&topic, pid) {
-                        let _ = log.append_control_batch(
-                            leader_epoch,
-                            plan.producer_id,
-                            plan.producer_epoch,
-                            plan.committed,
-                            plan.coordinator_epoch,
-                            is_single_isr,
-                        );
+            for (leader_id, parts) in by_leader {
+                if leader_id == my_id {
+                    for (topic, pid) in parts {
+                        let (leader_epoch, is_single_isr) = meta
+                            .topics
+                            .get(&topic)
+                            .and_then(|t| t.partitions.get(&pid))
+                            .map(|p| (p.leader_epoch, p.isr.len() <= 1))
+                            .unwrap_or((0, true));
+                        if let Ok(log) = self.open_or_get_log(&topic, pid)
+                            && log
+                                .append_control_batch(
+                                    leader_epoch,
+                                    plan.producer_id,
+                                    plan.producer_epoch,
+                                    plan.committed,
+                                    plan.coordinator_epoch,
+                                    is_single_isr,
+                                )
+                                .is_ok()
+                        {
+                            remaining.remove(&(topic, pid));
+                        }
+                    }
+                } else if let Some(broker) = meta.brokers.get(&leader_id) {
+                    let addr = format!("{}:{}", broker.host, broker.port);
+                    let mut by_topic: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+                    for (t, p) in parts {
+                        by_topic.entry(t).or_default().push(p);
+                    }
+                    let topics: Vec<WritableTxnMarkerTopic> = by_topic
+                        .into_iter()
+                        .map(|(t, ps)| {
+                            WritableTxnMarkerTopic::default()
+                                .with_name(TopicName::from(StrBytes::from_string(t)))
+                                .with_partition_indexes(ps)
+                        })
+                        .collect();
+                    let req = WriteTxnMarkersRequest::default().with_markers(vec![
+                        WritableTxnMarker::default()
+                            .with_producer_id(plan.producer_id.into())
+                            .with_producer_epoch(plan.producer_epoch)
+                            .with_transaction_result(plan.committed)
+                            .with_coordinator_epoch(plan.coordinator_epoch)
+                            .with_topics(topics),
+                    ]);
+                    if let Ok(resp) = send_write_txn_markers(self, &addr, &req).await {
+                        for mr in resp.markers {
+                            for tr in mr.topics {
+                                let tname = tr.name.as_str();
+                                for pr in tr.partitions {
+                                    if pr.error_code == 0 {
+                                        remaining.remove(&(tname.to_string(), pr.partition_index));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else if let Some(broker) = meta.brokers.get(&leader_id) {
-                let addr = format!("{}:{}", broker.host, broker.port);
-                let mut by_topic: BTreeMap<String, Vec<i32>> = BTreeMap::new();
-                for (t, p) in parts {
-                    by_topic.entry(t).or_default().push(p);
-                }
-                let topics: Vec<WritableTxnMarkerTopic> = by_topic
-                    .into_iter()
-                    .map(|(t, ps)| {
-                        WritableTxnMarkerTopic::default()
-                            .with_name(TopicName::from(StrBytes::from_string(t)))
-                            .with_partition_indexes(ps)
-                    })
-                    .collect();
-                let req = WriteTxnMarkersRequest::default().with_markers(vec![
-                    WritableTxnMarker::default()
-                        .with_producer_id(plan.producer_id.into())
-                        .with_producer_epoch(plan.producer_epoch)
-                        .with_transaction_result(plan.committed)
-                        .with_coordinator_epoch(plan.coordinator_epoch)
-                        .with_topics(topics),
-                ]);
-                let _ = send_write_txn_markers(&addr, &req).await;
+            }
+
+            if !remaining.is_empty() && attempt + 1 < 20 {
+                sleep(Duration::from_millis(300)).await;
             }
         }
 
@@ -556,6 +713,7 @@ impl BrokerState {
 
         self.txns
             .complete_end_txn(&plan.transactional_id, plan.committed);
+        self.persist_transaction(&plan.transactional_id).await;
     }
 
     pub fn credential_lookup(&self) -> CredentialLookup {
@@ -600,6 +758,260 @@ impl BrokerState {
             .with_metadata(|m| m.acls.iter().map(acl_record_to_binding).collect::<Vec<_>>());
         self.authorizer
             .authorize(&bindings, principal, host, resource_type, resource_name, op)
+    }
+
+    /// Resolve the active Raft coordinator broker, or `None` during a brief leader election.
+    pub fn active_coordinator_broker(&self) -> Option<BrokerRegistration> {
+        let lid = self.raft.leader_id()? as i32;
+        let meta = self.raft.metadata();
+        meta.brokers.get(&lid).filter(|b| b.alive).cloned()
+    }
+
+    /// Ensure this broker is the active coordinator (Raft leader) and has hydrated
+    /// group/transaction coordinator state for the current Raft term.
+    pub fn check_is_coordinator(self: &Arc<Self>) -> std::result::Result<(), ResponseError> {
+        let Some(lid) = self.raft.leader_id() else {
+            return Err(ResponseError::CoordinatorNotAvailable);
+        };
+        if lid as i32 != self.config.broker_id {
+            return Err(ResponseError::NotCoordinator);
+        }
+        self.ensure_coordinator_hydrated();
+        Ok(())
+    }
+
+    /// Hydrate classic groups, KIP-848 groups, and transaction state from Raft metadata
+    /// whenever this broker starts up or takes over leadership in a new Raft term.
+    pub fn ensure_coordinator_hydrated(self: &Arc<Self>) {
+        if !self.raft.is_leader() {
+            return;
+        }
+        let term = self.raft.current_term();
+        if term == 0 {
+            return;
+        }
+        let pending_txns = {
+            let mut synced = self.hydrated_coordinator_term.lock();
+            if *synced == term {
+                return;
+            }
+            let meta = self.raft.metadata();
+            let pending = self.hydrate_coordinators_from_metadata(&meta);
+            *synced = term;
+            pending
+        };
+        for plan in pending_txns {
+            let st = Arc::clone(self);
+            tokio::spawn(async move {
+                st.execute_end_txn_plan(plan).await;
+            });
+        }
+    }
+
+    fn hydrate_coordinators_from_metadata(&self, meta: &ClusterMetadata) -> Vec<EndTxnPlan> {
+        let classic_snaps: Vec<ClassicGroupStateSnapshot> = meta
+            .classic_groups
+            .values()
+            .map(|r| ClassicGroupStateSnapshot {
+                group_id: r.group_id.clone(),
+                protocol_type: r.protocol_type.clone(),
+                protocol_name: r.protocol_name.clone(),
+                generation_id: r.generation_id,
+                leader: r.leader.clone(),
+                state: GroupState::from_kafka_str(&r.state),
+                members: r
+                    .members
+                    .iter()
+                    .map(|m| ClassicGroupMemberStateSnapshot {
+                        member_id: m.member_id.clone(),
+                        group_instance_id: m.group_instance_id.clone(),
+                        client_id: m.client_id.clone(),
+                        client_host: m.client_host.clone(),
+                        session_timeout_ms: m.session_timeout_ms,
+                        rebalance_timeout_ms: m.rebalance_timeout_ms,
+                        protocols: m.protocols.clone(),
+                        assignment: m.assignment.clone(),
+                    })
+                    .collect(),
+                static_members: r.static_members.clone(),
+            })
+            .collect();
+        self.groups.replace_all(classic_snaps);
+
+        let kip848_snaps: Vec<Kip848GroupStateSnapshot> = meta
+            .kip848_groups
+            .values()
+            .map(|r| Kip848GroupStateSnapshot {
+                group_id: r.group_id.clone(),
+                group_epoch: r.group_epoch,
+                assignment_epoch: r.assignment_epoch,
+                assignor_name: r.assignor_name.clone(),
+                members: r
+                    .members
+                    .iter()
+                    .map(|m| Kip848MemberStateSnapshot {
+                        member_id: m.member_id.clone(),
+                        instance_id: m.instance_id.clone(),
+                        rack_id: m.rack_id.clone(),
+                        member_epoch: m.member_epoch,
+                        client_id: m.client_id.clone(),
+                        client_host: m.client_host.clone(),
+                        rebalance_timeout_ms: m.rebalance_timeout_ms,
+                        subscribed_topics: m.subscribed_topics.clone(),
+                        current_assignment: m.current_assignment.clone(),
+                        target_assignment: m.target_assignment.clone(),
+                    })
+                    .collect(),
+                static_members: r.static_members.clone(),
+            })
+            .collect();
+        self.kip848.replace_all(kip848_snaps);
+
+        let txn_metas: Vec<TransactionMetadata> = meta
+            .transactions
+            .values()
+            .map(|r| {
+                let mut staged_offsets: BTreeMap<String, BTreeMap<(String, i32), StagedTxnOffset>> =
+                    BTreeMap::new();
+                for (gid, topic, pid, offset, leader_epoch, metadata) in &r.staged_offsets {
+                    staged_offsets.entry(gid.clone()).or_default().insert(
+                        (topic.clone(), *pid),
+                        StagedTxnOffset {
+                            offset: *offset,
+                            leader_epoch: *leader_epoch,
+                            metadata: metadata.clone(),
+                        },
+                    );
+                }
+                TransactionMetadata {
+                    transactional_id: r.transactional_id.clone(),
+                    producer_id: r.producer_id,
+                    producer_epoch: r.producer_epoch,
+                    coordinator_epoch: r.coordinator_epoch,
+                    txn_timeout_ms: r.txn_timeout_ms,
+                    state: TxnState::from_kafka_str(&r.state),
+                    partitions: r.partitions.iter().cloned().collect(),
+                    groups: r.groups.iter().cloned().collect(),
+                    staged_offsets,
+                    txn_start_timestamp_ms: r.txn_start_timestamp_ms,
+                    last_update_ms: r.last_update_ms,
+                }
+            })
+            .collect();
+        self.txns.replace_all(txn_metas)
+    }
+
+    pub async fn persist_classic_group(&self, group_id: &str) {
+        if let Some(snap) = self.groups.snapshot_group(group_id) {
+            let rec = ClassicGroupRecord {
+                group_id: snap.group_id,
+                protocol_type: snap.protocol_type,
+                protocol_name: snap.protocol_name,
+                generation_id: snap.generation_id,
+                leader: snap.leader,
+                state: snap.state.as_kafka_str().to_string(),
+                members: snap
+                    .members
+                    .into_iter()
+                    .map(|m| ClassicGroupMemberRecord {
+                        member_id: m.member_id,
+                        group_instance_id: m.group_instance_id,
+                        client_id: m.client_id,
+                        client_host: m.client_host,
+                        session_timeout_ms: m.session_timeout_ms,
+                        rebalance_timeout_ms: m.rebalance_timeout_ms,
+                        protocols: m.protocols,
+                        assignment: m.assignment,
+                    })
+                    .collect(),
+                static_members: snap.static_members,
+            };
+            let _ = self
+                .raft
+                .apply(MetadataCommand::UpsertClassicGroup(rec))
+                .await;
+        } else {
+            let _ = self
+                .raft
+                .apply(MetadataCommand::DeleteClassicGroup {
+                    group_id: group_id.to_string(),
+                })
+                .await;
+        }
+    }
+
+    pub async fn persist_kip848_group(&self, group_id: &str) {
+        if let Some(snap) = self.kip848.snapshot_group(group_id) {
+            let rec = Kip848GroupRecord {
+                group_id: snap.group_id,
+                group_epoch: snap.group_epoch,
+                assignment_epoch: snap.assignment_epoch,
+                assignor_name: snap.assignor_name,
+                members: snap
+                    .members
+                    .into_iter()
+                    .map(|m| Kip848MemberRecord {
+                        member_id: m.member_id,
+                        instance_id: m.instance_id,
+                        rack_id: m.rack_id,
+                        member_epoch: m.member_epoch,
+                        client_id: m.client_id,
+                        client_host: m.client_host,
+                        rebalance_timeout_ms: m.rebalance_timeout_ms,
+                        subscribed_topics: m.subscribed_topics,
+                        current_assignment: m.current_assignment,
+                        target_assignment: m.target_assignment,
+                    })
+                    .collect(),
+                static_members: snap.static_members,
+            };
+            let _ = self
+                .raft
+                .apply(MetadataCommand::UpsertKip848Group(rec))
+                .await;
+        } else {
+            let _ = self
+                .raft
+                .apply(MetadataCommand::DeleteKip848Group {
+                    group_id: group_id.to_string(),
+                })
+                .await;
+        }
+    }
+
+    pub async fn persist_transaction(&self, transactional_id: &str) {
+        if let Some(txn) = self.txns.snapshot_transaction(transactional_id) {
+            let mut staged = Vec::new();
+            for (gid, tp_map) in txn.staged_offsets {
+                for ((topic, pid), off) in tp_map {
+                    staged.push((
+                        gid.clone(),
+                        topic,
+                        pid,
+                        off.offset,
+                        off.leader_epoch,
+                        off.metadata,
+                    ));
+                }
+            }
+            let rec = TransactionRecord {
+                transactional_id: txn.transactional_id,
+                producer_id: txn.producer_id,
+                producer_epoch: txn.producer_epoch,
+                coordinator_epoch: txn.coordinator_epoch,
+                txn_timeout_ms: txn.txn_timeout_ms,
+                state: txn.state.as_kafka_str().to_string(),
+                partitions: txn.partitions.into_iter().collect(),
+                groups: txn.groups.into_iter().collect(),
+                staged_offsets: staged,
+                txn_start_timestamp_ms: txn.txn_start_timestamp_ms,
+                last_update_ms: txn.last_update_ms,
+            };
+            let _ = self
+                .raft
+                .apply(MetadataCommand::UpsertTransaction(rec))
+                .await;
+        }
     }
 
     /// Resolve the coordinator broker for a group or transaction key.
@@ -707,14 +1119,17 @@ impl Broker {
         let (advertised_host, advertised_port) =
             parse_advertised_addr(config.advertised_addr.as_deref(), kafka_addr);
 
-        let tls_acceptor = if config.security_protocol.uses_tls() {
+        let (tls_acceptor, tls_connector) = if config.security_protocol.uses_tls() {
             let tls_cfg = config
                 .tls
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("TLS protocol configured without [tls] cert/key"))?;
-            Some(build_tls_acceptor(tls_cfg)?)
+            (
+                Some(build_tls_acceptor(tls_cfg)?),
+                Some(build_tls_connector(tls_cfg)?),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let raft = RaftController::start(
@@ -753,8 +1168,11 @@ impl Broker {
             quotas: QuotaManager::new(),
             fetch_sessions: FetchSessionCache::default(),
             metrics: metrics.clone(),
+            tls_connector,
             replica_progress: DashMap::new(),
             fetchers: Mutex::new(HashMap::new()),
+            hydrated_coordinator_term: Mutex::new(0),
+            partition_update_lock: tokio::sync::Mutex::new(()),
         });
 
         // Register this broker in Raft cluster metadata.
@@ -774,6 +1192,7 @@ impl Broker {
             .await
             .context("register broker in raft metadata")?;
 
+        state.ensure_coordinator_hydrated();
         state.reconcile_local_replicas();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -831,6 +1250,9 @@ impl Broker {
                         _ = sd.changed() => if *sd.borrow() { break; },
                         res = meta_rx.changed() => {
                             if res.is_err() { break; }
+                            if !st.raft.is_leader() {
+                                *st.hydrated_coordinator_term.lock() = 0;
+                            }
                             st.reconcile_local_replicas();
                         }
                     }
@@ -867,20 +1289,34 @@ impl Broker {
                         })
                         .await;
 
-                    // 2. Expire classic & KIP-848 consumer group sessions and expired transactions.
-                    st.groups.expire_sessions();
-                    let tp_map = st.topic_partitions_map();
-                    st.kip848.expire_sessions(&tp_map);
-                    for expired_plan in st.txns.collect_expired_transactions() {
-                        st.execute_end_txn_plan(expired_plan).await;
+                    // 2. Expire classic & KIP-848 consumer group sessions and expired transactions
+                    // (only on the active Raft leader / coordinator).
+                    if st.raft.is_leader() {
+                        st.ensure_coordinator_hydrated();
+                        let expired_classic = st.groups.expire_sessions();
+                        for gid in expired_classic {
+                            st.persist_classic_group(&gid).await;
+                        }
+                        let tp_map = st.topic_partitions_map();
+                        let expired_kip848 = st.kip848.expire_sessions(&tp_map);
+                        for gid in expired_kip848 {
+                            st.persist_kip848_group(&gid).await;
+                        }
+                        for expired_plan in st.txns.collect_expired_transactions() {
+                            st.persist_transaction(&expired_plan.transactional_id).await;
+                            st.execute_end_txn_plan(expired_plan).await;
+                        }
+                    } else {
+                        *st.hydrated_coordinator_term.lock() = 0;
                     }
 
                     // 3. Leader-only ISR shrink check for lagging followers.
                     check_isr_shrink(&st, now).await;
 
-                    // 4. Controller-only broker failure detection & automatic leader failover.
+                    // 4. Controller-only broker failure detection, leader failover, and reassignment completion.
                     if st.raft.is_leader() {
                         check_broker_failover(&st, now).await;
+                        check_reassignment_completion(&st).await;
                     }
 
                     // 5. Periodic log retention (ms, bytes, smart disk %) and compaction.
@@ -940,12 +1376,53 @@ impl Broker {
                 let _ = f.stop_tx.send(true);
             }
         }
-        // Mark broker down cleanly if cluster is still reachable.
+        // Controlled shutdown: hand off partitions led by this broker to another live ISR
+        // replica and mark broker down cleanly if cluster is still reachable.
+        let my_id = self.state.config.broker_id;
+        let meta = self.state.raft.metadata();
+        for (topic_name, topic) in &meta.topics {
+            for (&pid, part) in &topic.partitions {
+                if part.leader != my_id {
+                    continue;
+                }
+                let next_isr: Vec<i32> = part
+                    .isr
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        id != my_id && meta.brokers.get(&id).map(|b| b.alive).unwrap_or(false)
+                    })
+                    .collect();
+                if let Some(&new_leader) = next_isr.first() {
+                    let mut offline = part.offline_replicas.clone();
+                    if !offline.contains(&my_id) {
+                        offline.push(my_id);
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        self.state
+                            .raft
+                            .apply(MetadataCommand::UpdatePartitionState {
+                                topic: topic_name.clone(),
+                                partition: pid,
+                                leader: new_leader,
+                                leader_epoch: part.leader_epoch + 1,
+                                replicas: part.replicas.clone(),
+                                isr: next_isr,
+                                offline_replicas: offline,
+                                adding_replicas: part.adding_replicas.clone(),
+                                removing_replicas: part.removing_replicas.clone(),
+                            }),
+                    )
+                    .await;
+                }
+            }
+        }
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
-            self.state.raft.apply(MetadataCommand::MarkBrokerDown {
-                broker_id: self.state.config.broker_id,
-            }),
+            self.state
+                .raft
+                .apply(MetadataCommand::MarkBrokerDown { broker_id: my_id }),
         )
         .await;
         // Flush all local commit logs.
@@ -1006,6 +1483,8 @@ async fn check_isr_shrink(st: &Arc<BrokerState>, now_ms: i64) {
                         removing_replicas: part.removing_replicas.clone(),
                     })
                     .await;
+                // Wake any in-flight acks=-1 producers waiting on HW/ISR.
+                log.notifier().notify_waiters();
             }
         }
     }
@@ -1102,6 +1581,30 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                     removing_replicas: part.removing_replicas.clone(),
                 })
                 .await;
+            if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
+                log.notifier().notify_waiters();
+            }
+        }
+    }
+}
+
+async fn check_reassignment_completion(st: &Arc<BrokerState>) {
+    let meta = st.raft.metadata();
+    for (topic_name, topic) in &meta.topics {
+        for (&pid, part) in &topic.partitions {
+            if part.adding_replicas.is_empty() && part.removing_replicas.is_empty() {
+                continue;
+            }
+            let target_replicas: Vec<i32> = part
+                .replicas
+                .iter()
+                .copied()
+                .filter(|r| !part.removing_replicas.contains(r))
+                .collect();
+            if !target_replicas.is_empty() && target_replicas.iter().all(|r| part.isr.contains(r)) {
+                st.apply_isr_or_reassignment_update(topic_name, pid, None)
+                    .await;
+            }
         }
     }
 }

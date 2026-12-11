@@ -35,6 +35,18 @@ impl TxnState {
             Self::Dead => "Dead",
         }
     }
+
+    pub fn from_kafka_str(s: &str) -> Self {
+        match s {
+            "Ongoing" => Self::Ongoing,
+            "PrepareCommit" => Self::PrepareCommit,
+            "PrepareAbort" => Self::PrepareAbort,
+            "CompleteCommit" => Self::CompleteCommit,
+            "CompleteAbort" => Self::CompleteAbort,
+            "Dead" => Self::Dead,
+            _ => Self::Empty,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +129,39 @@ impl TransactionCoordinator {
     /// Restore persisted transaction metadata (e.g., on startup from Raft state).
     pub fn restore(&self, meta: TransactionMetadata) {
         self.txns.lock().insert(meta.transactional_id.clone(), meta);
+    }
+
+    /// Snapshot a single transaction for Raft replication.
+    pub fn snapshot_transaction(&self, transactional_id: &str) -> Option<TransactionMetadata> {
+        self.txns.lock().get(transactional_id).cloned()
+    }
+
+    /// Replace all in-memory transaction state from Raft metadata on startup or failover,
+    /// returning any `PrepareCommit` / `PrepareAbort` plans whose marker writes must be resumed.
+    pub fn replace_all(&self, items: Vec<TransactionMetadata>) -> Vec<EndTxnPlan> {
+        let mut map = self.txns.lock();
+        map.clear();
+        let mut pending = Vec::new();
+        for meta in items {
+            if matches!(meta.state, TxnState::PrepareCommit | TxnState::PrepareAbort) {
+                let committed = meta.state == TxnState::PrepareCommit;
+                pending.push(EndTxnPlan {
+                    transactional_id: meta.transactional_id.clone(),
+                    producer_id: meta.producer_id,
+                    producer_epoch: meta.producer_epoch,
+                    coordinator_epoch: meta.coordinator_epoch,
+                    committed,
+                    partitions: meta.partitions.iter().cloned().collect(),
+                    staged_offsets: if committed {
+                        meta.staged_offsets.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                });
+            }
+            map.insert(meta.transactional_id.clone(), meta);
+        }
+        pending
     }
 
     /// Initialize or fence a transactional producer (`InitProducerId`).
