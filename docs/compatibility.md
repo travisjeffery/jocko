@@ -164,6 +164,10 @@ consumption timeouts are failures for this topology; adding a third broker in
 the adapter would change the test. They are distinct from the three-broker
 replication tests and from restarting a broker in a rolling bounce.
 
+The opt-in [three-voter target](#three-voter-broker-failure-opt-in) runs the
+same 12 cases with a third broker as a separately reported topology; it does
+not change these results.
+
 No upstream `delete_records_test.py` exists in this source tree; the runner
 includes a supplemental low-watermark test. Upstream `authorizer_test.py`
 requires separate SSL/SASL listeners and GSSAPI; the single-listener ACL tests
@@ -346,6 +350,153 @@ The table records the last completed result per selected case during this change
 | `test_transactions` | `failure_mode=clean_bounce; bounce_target=clients; check_order=yes; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=no; use_transactions_v2=no` | PASS |
 | `test_transactions` | `failure_mode=hard_bounce; bounce_target=brokers; check_order=no; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=yes; group_protocol=consumer; use_transactions_v2=no` | PASS |
 | `test_transactions` | `failure_mode=hard_bounce; bounce_target=clients; check_order=no; use_group_metadata=yes; metadata_quorum=combined; use_new_coordinator=yes; group_protocol=consumer; use_transactions_v2=no` | PASS |
+
+</details>
+
+#### Three-voter broker failure (opt-in)
+
+`make ducktape-three-voter` runs the same 12 upstream `test_broker_failure`
+cases on three brokers instead of two, so losing one broker leaves a Raft
+majority. It is a separate target, not part of `make ducktape-compat`, and its
+results are not included in the totals above.
+
+[`three_voter.py`](../compat/ducktape/jocko_ducktape/three_voter.py) changes
+only the topology:
+
+- three Jocko nodes, each a broker and a Raft voter, instead of two;
+- the test topic keeps one partition with replication factor 2, assigned to
+  brokers 1 and 2, so the broker the test stops (`kafka.nodes[0]`, broker 1)
+  holds a replica, as both brokers do in the original.
+
+The test method, workload, message counts, timeouts and assertions are
+upstream's. Each case stops broker 1 for good, with the upstream signal:
+`SIGKILL` when `clean_shutdown` is false and `SIGTERM` when it is true. Jocko
+handles `SIGTERM` with a controlled shutdown that tries to move the partition
+leadership it holds to another in-sync replica before exiting, so the clean
+cases are not hard kills.
+The old/new coordinator parameter is a Kafka broker setting with no Jocko
+equivalent (Jocko has one group coordinator); those rows differ only in the
+client's group protocol.
+
+Immediately before the signal, a probe runs the official
+`kafka-metadata-quorum.sh`, `kafka-topics.sh` and `kafka-consumer-groups.sh`
+and reads `/readyz` on each broker. Unless the quorum has exactly voters 1, 2
+and 3 and no observers, every broker reports three live brokers, and the
+partition has two replicas that are both in the ISR, including broker 1, the
+probe does not send the signal and reports SETUP INVALID, which is not a broker
+result. These checks delay the signal by 2–3 seconds. After the signal, the
+probe records when the broker process exits, `/readyz` changes on every broker
+(polled every 0.5 seconds), the same tool output about every 5 seconds, and the
+consumer counters the test asserts on. The report adds the verifiable
+consumers' partition callbacks. Each case starts on newly created containers,
+each limited to 2 CPUs, 2 GiB of memory and 2,048 processes (the Ducktape
+driver gets 4 CPUs and 4 GiB).
+
+To reproduce:
+
+```sh
+make ducktape-three-voter DUCKTAPE_ARGS="--evidence-dir /tmp/three-voter"
+```
+
+The runner prints the per-case table and writes it to the evidence directory as
+`three_voter_matrix.md` and `three_voter_matrix.json`, next to each case's
+Ducktape results. To run one case, use `python3 compat/ducktape/run.py
+--topology three_voter --resource-limits --spec <spec> --parameters '<json>'`.
+`make ducktape-harness-test` runs the unit tests for the case selection and
+evidence parsing; it needs no containers.
+
+**Observed (Kafka 4.0.2): each of two full matrix runs had 11 passes and 1
+failure, and no case was SETUP INVALID.** All 16 classic-protocol runs and all
+4 KIP-848 runs with `SIGKILL` passed. Each run's failure was a different
+KIP-848 case with `SIGTERM`, so the clean-shutdown, no-autocommit, KIP-848 case
+was run five more times on new clusters: 3 passed and 2 failed.
+
+| Signal | Autocommit | Coordinator / group protocol | Run 1 | Run 2 | Two brokers (above) |
+|---|---|---|---|---|---|
+| `SIGKILL` | no | old / classic | PASS | PASS | FAIL |
+| `SIGKILL` | no | new / classic | PASS | PASS | FAIL |
+| `SIGKILL` | no | new / consumer | PASS | PASS | FAIL |
+| `SIGKILL` | yes | old / classic | PASS | PASS | FAIL |
+| `SIGKILL` | yes | new / classic | PASS | PASS | FAIL |
+| `SIGKILL` | yes | new / consumer | PASS | PASS | FAIL |
+| `SIGTERM` | no | old / classic | PASS | PASS | FAIL |
+| `SIGTERM` | no | new / classic | PASS | PASS | FAIL |
+| `SIGTERM` | no | new / consumer | FAIL — rebalance | PASS | FAIL |
+| `SIGTERM` | yes | old / classic | PASS | PASS | FAIL |
+| `SIGTERM` | yes | new / classic | PASS | PASS | FAIL |
+| `SIGTERM` | yes | new / consumer | PASS | FAIL — rebalance | FAIL |
+
+In all 29 runs, the probe found voters 1, 2 and 3 with no observers before the
+signal, broker 1 as controller, partition leader and group coordinator, and
+ISR 1, 2. Broker 1 was never restarted. Afterwards broker 2 led the partition
+with ISR 2, broker 2 or 3 was controller and group coordinator, and the voter
+set still listed broker 1, with two of its three voters running.
+
+- **`SIGKILL`:** the survivors elected a new controller about 1.6 seconds after
+  the signal and removed broker 1 from the live set after its 6-second session
+  timeout. The consumers received the 1,000 new records the test waits for in
+  5.7–12.9 seconds.
+- **`SIGTERM`:** broker 1 logged a graceful shutdown and exited within 0.4
+  seconds, the survivors reported two live brokers within 0.6 seconds and a new
+  controller 1.6–2.1 seconds after the signal, and the consumers received the
+  1,000 new records in 1.7–3.1 seconds.
+
+The upstream limit for those records is 35 seconds. Every run that reached the
+final assertions passed them: position equal to records consumed and, without
+autocommit, last committed offset equal to position.
+
+**KIP-848 failures:** all four failures (two in the full runs, two in the
+repeats) are the same upstream assertion, "Broker failure should not cause a
+rebalance". Losing the broker does not cause them. With one partition and three
+members, Jocko's KIP-848 coordinator gives the partition to the first member to
+join and sometimes moves it to another member once the rest have joined. In the
+four failures, the new owner was given the partition about 5 seconds before the
+previous owner finished revoking it. In the three failures where the probe
+captured `kafka-consumer-groups.sh --describe --members --verbose` (run 1
+predates it), that output already showed the new owner holding the partition
+and the group as Stable during this time. Kafka's coordinator does not give a
+partition to a member while another member still owns it, and reports the group
+as reconciling until every member has caught up. The test waits for a Stable
+group with a valid assignment, then sends the signal. When the signal arrives
+before the move completes, the late assignment callback raises the rebalance
+count. In five passing runs the same move finished about 5 seconds after the
+group formed, before the signal. In one passing repeat it came after the signal
+but did not raise the counter, which is the highest number of assignment
+callbacks any one consumer has received. This is a Jocko KIP-848 coordinator
+defect, not a quorum or failover result.
+
+**Compared with two brokers:** with two voters, all 12 cases fail. Eleven time
+out waiting for consumption and one consumer does not stop in time, because
+the surviving broker has no Raft majority. With three voters, those same
+assertions passed in every run that reached them. The only failure was the
+KIP-848 rebalance assertion described above. The two-broker results stand as
+recorded; the three-voter results are consistent with their timeouts coming
+from the lost metadata majority.
+
+<details>
+<summary>Run 2, per case</summary>
+
+Process exit is the time from the signal until the broker process was gone.
+Consumed at signal is how many records the consumers had consumed when the
+signal was sent. Partition moves are assignment callbacks for the partition
+after the signal, before the consumers were stopped. Rebalances is the
+upstream counter before the signal and after the consumption wait. "Not
+reached" means the test stopped at an earlier assertion.
+
+| Signal | Autocommit | Coordinator / protocol | Result | Time (s) | Voters | Controller | Leader / ISR | Group coordinator | Process exit (s) | Consumed at signal | Partition moves (s) | Rebalances | 1,000 consumed (s) | stop_all (s) | Position = consumed (= last commit) |
+|---|---|---|---|---:|---|---|---|---|---:|---:|---|---|---:|---:|---|
+| `SIGKILL` | no | old / classic | PASS | 26.4 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.1 | 2567 | none | 1 → 1 | 6.4 | 1.4 | 5855 = 5855 = 5855 |
+| `SIGKILL` | no | new / classic | PASS | 25.0 | 1,2,3 | 1 → 2 | 1 / 1,2 → 2 / 2 | 1 → 2 | 0.1 | 2555 | none | 1 → 1 | 6.1 | 1.4 | 6179 = 6179 = 6179 |
+| `SIGKILL` | no | new / consumer | PASS | 37.9 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.1 | 5114 | none | 1 → 1 | 12.9 | 1.7 | 11638 = 11638 = 11638 |
+| `SIGKILL` | yes | old / classic | PASS | 25.1 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.1 | 2527 | none | 1 → 1 | 5.7 | 1.5 | 5730 = 5730 |
+| `SIGKILL` | yes | new / classic | PASS | 25.2 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.1 | 2503 | none | 1 → 1 | 6.3 | 1.4 | 5744 = 5744 |
+| `SIGKILL` | yes | new / consumer | PASS | 36.0 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.1 | 6841 | none | 2 → 2 | 7.6 | 1.4 | 10706 = 10706 |
+| `SIGTERM` | no | old / classic | PASS | 22.6 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.3 | 2802 | none | 1 → 1 | 2.1 | 1.4 | 4455 = 4455 = 4455 |
+| `SIGTERM` | no | new / classic | PASS | 22.2 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.1 | 2893 | none | 1 → 1 | 2.1 | 1.4 | 4543 = 4543 = 4543 |
+| `SIGTERM` | no | new / consumer | PASS | 30.3 | 1,2,3 | 1 → 2 | 1 / 1,2 → 2 / 2 | 1 → 2 | 0.3 | 6932 | none | 2 → 2 | 2.2 | 1.4 | 8392 = 8392 = 8392 |
+| `SIGTERM` | yes | old / classic | PASS | 21.6 | 1,2,3 | 1 → 2 | 1 / 1,2 → 2 / 2 | 1 → 2 | 0.3 | 2537 | none | 1 → 1 | 2.1 | 1.3 | 4139 = 4139 |
+| `SIGTERM` | yes | new / classic | PASS | 21.1 | 1,2,3 | 1 → 2 | 1 / 1,2 → 2 / 2 | 1 → 2 | 0.3 | 2580 | none | 1 → 1 | 2.1 | 1.4 | 3712 = 3712 |
+| `SIGTERM` | yes | new / consumer | FAIL — rebalance | 29.7 | 1,2,3 | 1 → 3 | 1 / 1,2 → 2 / 2 | 1 → 3 | 0.3 | 500 | +0.7 | 1 → 2 | 2.5 | – | not reached |
 
 </details>
 

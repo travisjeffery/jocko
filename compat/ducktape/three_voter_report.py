@@ -224,6 +224,9 @@ def render_markdown(rows: list[dict[str, Any]]) -> str:
         if r["signal"] and r["expected_signal"] and r["signal"] != r["expected_signal"]:
             shutdown += f" sent {r['signal']}"
         commit = f" = {_fmt(r['last_commit'])}" if r["last_commit_checked"] else ""
+        # Upstream stops the consumers and compares positions only after the earlier assertions pass.
+        final = (f"{_fmt(r['position'])} = {_fmt(r['total_consumed'])}{commit}"
+                 if r["stop_all_s"] is not None else "not reached")
         result = f"**{r['result']}**"
         if r["cause"] and r["status"] != "PASS":
             result += f": {r['cause'][:120]}"
@@ -237,7 +240,7 @@ def render_markdown(rows: list[dict[str, Any]]) -> str:
             f"{_fmt(r['coordinator_before'])} → {_fmt(r['coordinator_after'])} | {_fmt(r['process_exit_s'])} | "
             f"{_fmt(r.get('consumed_at_kill'))} | {moves} | "
             f"{_fmt(r['rebalances_before'])} → {_fmt(r['rebalances_after'])} | {_fmt(r['await_1000_s'])} | "
-            f"{_fmt(r['stop_all_s'])} | {_fmt(r['position'])} = {_fmt(r['total_consumed'])}{commit} |"
+            f"{_fmt(r['stop_all_s'])} | {final} |"
         )
     counts: dict[str, int] = {}
     for r in rows:

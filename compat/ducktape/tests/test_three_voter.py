@@ -212,6 +212,8 @@ class ReportTest(unittest.TestCase):
              "summary": "RuntimeError('SETUP INVALID (broker not signalled): ISR [2] differs')"}]}, [])
         self.assertEqual(row["result"], "SETUP INVALID")
         self.assertIn("SETUP INVALID", row["cause"])
+        self.assertIn("| not reached |", report.render_markdown([row]))
+        self.assertIn("Totals: 1 SETUP INVALID", report.render_markdown([row]))
 
 
 if __name__ == "__main__":
