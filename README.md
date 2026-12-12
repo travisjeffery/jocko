@@ -105,13 +105,71 @@ In another terminal:
 ./target/release/jocko consume --topic events --from-beginning --max-messages 1
 ```
 
+### Run with Docker (Published Image)
+
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to the
+GitHub Container Registry. Pull the current release (or `latest`):
+
+```bash
+docker pull ghcr.io/travisjeffery/jocko:v0.2.0
+# or
+docker pull ghcr.io/travisjeffery/jocko:latest
+```
+
+Run a single broker. The image entrypoint is `jocko` with default command
+`broker --data-dir /var/lib/jocko --bootstrap`; it exposes `9092` (Kafka),
+`9093` (Raft), and `9095` (metrics/health) and stores data in the
+`/var/lib/jocko` volume. Set `--advertised-addr` to an address your Kafka
+clients can reach:
+
+```bash
+docker run -d --name jocko \
+  -p 9092:9092 -p 9095:9095 \
+  -v jocko-data:/var/lib/jocko \
+  ghcr.io/travisjeffery/jocko:v0.2.0 \
+  broker --id 1 --data-dir /var/lib/jocko \
+  --broker-addr 0.0.0.0:9092 \
+  --advertised-addr 127.0.0.1:9092 \
+  --metrics-addr 0.0.0.0:9095 \
+  --bootstrap
+
+curl http://127.0.0.1:9095/readyz
+docker exec jocko jocko topic create --topic events --partitions 3
+```
+
 ### Run a 3-Node Cluster with Docker Compose
+
+The repository [`docker-compose.yml`](docker-compose.yml) builds the image
+from source:
 
 ```bash
 docker compose up --build
 ```
 
-Or build the standalone container image:
+To run the same 3-node cluster from the published image instead, save this as
+`docker-compose.override.yml` next to `docker-compose.yml` (Compose merges it
+automatically) and start without `--build`:
+
+```yaml
+services:
+  jocko-1:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    build: !reset null
+  jocko-2:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    build: !reset null
+  jocko-3:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    build: !reset null
+```
+
+```bash
+docker compose pull
+docker compose up -d
+curl http://127.0.0.1:9095/healthz
+```
+
+Or build the standalone container image yourself:
 
 ```bash
 docker build -t travisjeffery/jocko:latest .

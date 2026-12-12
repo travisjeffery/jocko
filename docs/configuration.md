@@ -89,6 +89,74 @@ jocko topic describe --broker-addr 127.0.0.1:9092 --topic orders
 
 For Docker Compose, see [`docker-compose.yml`](../docker-compose.yml) and [`_examples/cluster/README.md`](../_examples/cluster/README.md).
 
+## Run with Docker (Published Image)
+
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to the
+GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/travisjeffery/jocko:v0.2.0
+# or
+docker pull ghcr.io/travisjeffery/jocko:latest
+```
+
+The image entrypoint is `jocko` with default command
+`broker --data-dir /var/lib/jocko --bootstrap`. It exposes `9092` (Kafka wire
+protocol), `9093` (embedded Raft RPC), and `9095` (HTTP `/metrics`,
+`/healthz`, `/readyz`) and declares the data volume `/var/lib/jocko`.
+
+Run a single broker, publishing the Kafka and metrics ports and persisting
+data in a named volume. Set `--advertised-addr` to an address your Kafka
+clients can reach (for clients on the Docker host, the published
+`127.0.0.1:9092` below):
+
+```bash
+docker run -d --name jocko \
+  -p 9092:9092 -p 9095:9095 \
+  -v jocko-data:/var/lib/jocko \
+  ghcr.io/travisjeffery/jocko:v0.2.0 \
+  broker --id 1 --data-dir /var/lib/jocko \
+  --broker-addr 0.0.0.0:9092 \
+  --advertised-addr 127.0.0.1:9092 \
+  --metrics-addr 0.0.0.0:9095 \
+  --bootstrap
+
+curl http://127.0.0.1:9095/readyz
+docker exec jocko jocko topic create --topic events --partitions 3
+docker exec jocko jocko produce --topic events --key k1 --value "hello from jocko"
+docker exec jocko jocko consume --topic events --from-beginning --max-messages 1
+```
+
+To run the 3-node cluster from [`docker-compose.yml`](../docker-compose.yml)
+with the published image instead of building from source, save this as
+`docker-compose.override.yml` next to `docker-compose.yml` (Compose merges it
+automatically; `!reset null` drops the `build:` section) and start without
+`--build`:
+
+```yaml
+services:
+  jocko-1:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    build: !reset null
+  jocko-2:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    build: !reset null
+  jocko-3:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    build: !reset null
+```
+
+```bash
+docker compose pull
+docker compose up -d
+curl http://127.0.0.1:9095/healthz
+docker compose down -v
+```
+
+Without the override, `docker compose up --build` builds
+`travisjeffery/jocko:latest` from the repository [`Dockerfile`](../Dockerfile)
+as before.
+
 ## Configuration
 
 Jocko can be configured via a TOML file (`--config path/to/jocko.toml`), environment variables, and CLI flags. Precedence is: **CLI flags > environment variables > TOML file > built-in defaults**.

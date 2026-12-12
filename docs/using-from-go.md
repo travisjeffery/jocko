@@ -32,11 +32,12 @@ By default, `jocko broker` binds:
 
 See [docs/configuration.md](configuration.md) and [`config.example.toml`](../config.example.toml) for the full set of CLI flags, environment variables, TOML keys, and TLS/SASL/ACL options.
 
-To run Jocko in a container using the repository [`Dockerfile`](../Dockerfile) (`ENTRYPOINT ["jocko"]`, default `CMD ["broker", "--data-dir", "/var/lib/jocko", "--bootstrap"]`, exposing ports `9092`, `9093`, `9095` and volume `/var/lib/jocko`):
+To run Jocko in a container, pull the published multi-arch image from the
+GitHub Container Registry (`ENTRYPOINT ["jocko"]`, default `CMD ["broker", "--data-dir", "/var/lib/jocko", "--bootstrap"]`, exposing ports `9092`, `9093`, `9095` and volume `/var/lib/jocko`):
 
 ```bash
-docker build -t travisjeffery/jocko:latest .
-docker run --rm -p 9092:9092 -p 9095:9095 travisjeffery/jocko:latest \
+docker pull ghcr.io/travisjeffery/jocko:v0.2.0
+docker run --rm -p 9092:9092 -p 9095:9095 ghcr.io/travisjeffery/jocko:v0.2.0 \
   broker --id 1 --data-dir /var/lib/jocko \
   --broker-addr 0.0.0.0:9092 \
   --advertised-addr 127.0.0.1:9092 \
@@ -44,18 +45,25 @@ docker run --rm -p 9092:9092 -p 9095:9095 travisjeffery/jocko:latest \
   --bootstrap
 ```
 
-To run a 3-node replicated cluster with the repository [`docker-compose.yml`](../docker-compose.yml):
+You can also build the same image from the repository [`Dockerfile`](../Dockerfile) with `docker build -t travisjeffery/jocko:latest .` and run that tag instead.
+
+To run a 3-node replicated cluster with the repository [`docker-compose.yml`](../docker-compose.yml), either build from source:
 
 ```bash
 docker compose up --build
 ```
+
+or use the published image via a `docker-compose.override.yml` that sets
+`image: ghcr.io/travisjeffery/jocko:v0.2.0` and `build: !reset null` on each
+service, then run `docker compose pull && docker compose up -d` (see
+[docs/configuration.md](configuration.md#run-with-docker-published-image)).
 
 In [`docker-compose.yml`](../docker-compose.yml), brokers advertise `jocko-1:9092`, `jocko-2:9092`, and `jocko-3:9092` on the Compose network (with host ports `9092`/`9192`/`9292` and metrics ports `9095`/`9096`/`9097`). To run Jocko as a sidecar alongside a Go service in Compose:
 
 ```yaml
 services:
   jocko:
-    image: travisjeffery/jocko:latest
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
     command:
       - broker
       - --id=1
