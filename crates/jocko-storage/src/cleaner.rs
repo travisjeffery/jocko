@@ -1,7 +1,9 @@
 use crate::batch::parse_batch_v2_header;
 use crate::config::LogConfig;
 use crate::error::{Result, StorageError};
-use crate::segment::{INDEX_SUFFIX, LOG_SUFFIX, Segment, TIMEINDEX_SUFFIX, segment_stem};
+use crate::segment::{
+    INDEX_SUFFIX, LOG_SUFFIX, RECOVERY_SUFFIX, Segment, TIMEINDEX_SUFFIX, segment_stem,
+};
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::records::{
     Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions,
@@ -253,7 +255,7 @@ pub fn run_log_compaction(
         drop(cleaned);
 
         let stem = segment_stem(base_offset);
-        for suffix in [LOG_SUFFIX, INDEX_SUFFIX, TIMEINDEX_SUFFIX] {
+        for suffix in [LOG_SUFFIX, INDEX_SUFFIX, TIMEINDEX_SUFFIX, RECOVERY_SUFFIX] {
             let src = clean_dir.join(format!("{stem}{suffix}"));
             let dst = dir.join(format!("{stem}{suffix}"));
             if src.exists() {
