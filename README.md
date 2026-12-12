@@ -37,6 +37,8 @@ See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[
 ├── _examples/
 │   ├── cluster/                local & Docker Compose 3-node cluster guide
 │   └── clients/                Kafka client usage examples
+├── charts/
+│   └── jocko/                  Helm chart for a Kubernetes StatefulSet cluster
 └── crates/
     ├── jocko-storage/          commit log segments, indexes, compression, retention, compaction
     ├── jocko-raft/             embedded OpenRaft controller & replicated cluster metadata
@@ -116,6 +118,18 @@ Or build the standalone container image:
 ```bash
 docker build -t travisjeffery/jocko:latest .
 ```
+
+### Run a 3-Node Cluster on Kubernetes with Helm
+
+```bash
+helm install jocko charts/jocko --namespace jocko --create-namespace
+helm test jocko -n jocko
+```
+
+The chart runs the brokers as a StatefulSet with a headless service for
+Raft peer discovery, per-pod PVCs, and health probes. See the
+[chart README](charts/jocko/README.md) for client addressing, scaling,
+and persistence notes.
 
 ## Using from Go
 
