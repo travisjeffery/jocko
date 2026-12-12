@@ -56,3 +56,26 @@ jobs:
 
       - name: Smoke-test release binary
         run: ./target/release/jocko --help
+
+  storage-windows:
+    name: Storage crate on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build storage crate
+        run: cargo build -p jocko-storage
+
+      - name: Run Clippy on storage crate
+        run: cargo clippy -p jocko-storage --all-targets -- -D warnings
+
+      - name: Test storage crate
+        run: cargo test -p jocko-storage
