@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ printf "%s-test-cluster" (include "jocko.fullname" . | trunc 50 | trimSuffix "-") }}
+  # Deliberately not the broker selector labels, so the client and
+  # headless services never route Kafka traffic to this test pod.
+  labels:
+    helm.sh/chart: {{ include "jocko.chart" . }}
+    app.kubernetes.io/name: {{ include "jocko.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: test
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with .Values.image.pullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.podSecurityContext }}
+  securityContext:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    # Speaks the Kafka protocol through the client service using the CLI
+    # in the broker image. This verifies the bootstrap service, broker
+    # metadata and per-pod advertised DNS names from inside the cluster.
+    - name: test-cluster
+      image: {{ include "jocko.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command:
+        - jocko
+        - cluster
+        - describe
+        - --broker-addr
+        - {{ printf "%s.%s.svc.%s:%d" (include "jocko.clientServiceName" .) .Release.Namespace .Values.clusterDomain (int .Values.broker.kafkaPort) | quote }}
+      {{- with .Values.containerSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

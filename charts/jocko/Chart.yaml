@@ -1,0 +1,17 @@
+apiVersion: v2
+name: jocko
+description: A Kafka-compatible distributed commit log broker with an embedded Raft controller and no ZooKeeper.
+type: application
+# Chart version is independent of the Jocko release in appVersion.
+version: 0.1.0
+appVersion: "0.2.0"
+home: https://github.com/travisjeffery/jocko
+sources:
+  - https://github.com/travisjeffery/jocko
+keywords:
+  - kafka
+  - streaming
+  - commit-log
+maintainers:
+  - name: Travis Jeffery
+    url: https://github.com/travisjeffery

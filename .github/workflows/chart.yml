@@ -1,0 +1,63 @@
+name: Chart
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "charts/**"
+      - ".github/workflows/chart.yml"
+  pull_request:
+    paths:
+      - "charts/**"
+      - ".github/workflows/chart.yml"
+
+permissions:
+  contents: read
+
+env:
+  HELM_VERSION: v4.2.4
+  HELM_TARBALL_SHA256: c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3
+
+jobs:
+  lint-and-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Helm (pinned release, checksum verified)
+        run: |
+          set -euo pipefail
+          tarball="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "${RUNNER_TEMP}/${tarball}" \
+            "https://get.helm.sh/${tarball}"
+          echo "${HELM_TARBALL_SHA256}  ${RUNNER_TEMP}/${tarball}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${tarball}" -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/linux-amd64/helm" "${RUNNER_TEMP}/helm"
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/helm" version
+
+      - name: Lint the chart with default values
+        run: helm lint charts/jocko
+
+      - name: Render the chart with default values
+        run: helm template jocko charts/jocko --namespace jocko > /dev/null
+
+      - name: Lint and render a single-broker install
+        run: |
+          set -euo pipefail
+          helm lint charts/jocko \
+            --set replicaCount=1 \
+            --set broker.defaultReplicationFactor=1
+          helm template jocko charts/jocko --namespace jocko \
+            --set replicaCount=1 \
+            --set broker.defaultReplicationFactor=1 \
+            --set persistence.enabled=false > /dev/null
+
+      - name: Render with a digest pin and extra broker arguments
+        run: |
+          set -euo pipefail
+          helm template jocko charts/jocko --namespace jocko \
+            --set image.digest=sha256:acc9df2138a621ab9434dae9c1d3a3c90c7ea7ff4488c2021ce9cbe128c89cbd \
+            --set broker.clusterId=ci-cluster \
+            --set broker.extraArgs[0]=--no-auto-create-topics \
+            --set persistence.storageClass=standard > /dev/null

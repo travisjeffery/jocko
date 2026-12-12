@@ -1,0 +1,222 @@
+{{- if gt (int .Values.broker.defaultReplicationFactor) (int .Values.replicaCount) }}
+{{- fail (printf "broker.defaultReplicationFactor (%d) must not exceed replicaCount (%d)" (int .Values.broker.defaultReplicationFactor) (int .Values.replicaCount)) }}
+{{- end }}
+{{- if gt (len (include "jocko.fullname" .)) 60 }}
+{{- fail "release name is too long: pod hostnames are <fullname>-<ordinal> and must fit in a 63 character DNS label; shorten the release name or set fullnameOverride" }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "jocko.fullname" . }}
+  labels:
+    {{- include "jocko.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "jocko.headlessServiceName" . }}
+  replicas: {{ .Values.replicaCount }}
+  # OrderedReady brings up ordinal 0 first so it can bootstrap the Raft
+  # quorum before the joining brokers start, and rolls pods one at a time
+  # in reverse ordinal order on update.
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  minReadySeconds: 10
+  selector:
+    matchLabels:
+      {{- include "jocko.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "jocko.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.serviceAccountName }}
+      serviceAccountName: {{ .Values.serviceAccountName }}
+      {{- end }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: jocko
+          image: {{ include "jocko.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The broker ID and advertised addresses are per-pod, so derive
+          # them from the pod name at startup. Ordinal 0 bootstraps the
+          # Raft quorum; every other ordinal joins it. On restart with an
+          # existing data directory the broker detects the initialized
+          # Raft state and skips both paths, rejoining by replication.
+          # broker.extraArgs are passed as positional parameters after the
+          # script name, so they reach the broker verbatim as "$@".
+          command:
+            - /bin/sh
+            - -ec
+          args:
+            - |
+              ordinal="${POD_NAME##*-}"
+              case "${ordinal}" in
+                ''|*[!0-9]*)
+                  echo "cannot derive broker ordinal from pod name '${POD_NAME}'" >&2
+                  exit 1
+                  ;;
+              esac
+              broker_id=$((ordinal + 1))
+              fqdn="${POD_NAME}.${HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.${CLUSTER_DOMAIN}"
+              seed="${STATEFULSET_NAME}-0.${HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.${CLUSTER_DOMAIN}:{{ .Values.broker.raftPort }}"
+              if [ -n "${CLUSTER_ID:-}" ]; then
+                set -- --cluster-id "${CLUSTER_ID}" "$@"
+              fi
+              if [ "${ordinal}" = "0" ]; then
+                set -- --bootstrap "$@"
+              else
+                set -- --join "${seed}" "$@"
+              fi
+              exec jocko broker \
+                --id "${broker_id}" \
+                --data-dir "${DATA_DIR}" \
+                --broker-addr "0.0.0.0:{{ .Values.broker.kafkaPort }}" \
+                --advertised-addr "${fqdn}:{{ .Values.broker.kafkaPort }}" \
+                --raft-addr "0.0.0.0:{{ .Values.broker.raftPort }}" \
+                --advertised-raft-addr "${fqdn}:{{ .Values.broker.raftPort }}" \
+                --metrics-addr "0.0.0.0:{{ .Values.broker.metricsPort }}" \
+                --default-partitions "{{ .Values.broker.defaultPartitions }}" \
+                --default-replication-factor "{{ .Values.broker.defaultReplicationFactor }}" \
+                "$@"
+            - jocko-start
+            {{- range .Values.broker.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HEADLESS_SERVICE
+              value: {{ include "jocko.headlessServiceName" . | quote }}
+            - name: STATEFULSET_NAME
+              value: {{ include "jocko.fullname" . | quote }}
+            - name: CLUSTER_DOMAIN
+              value: {{ .Values.clusterDomain | quote }}
+            - name: CLUSTER_ID
+              value: {{ .Values.broker.clusterId | quote }}
+            - name: DATA_DIR
+              value: {{ .Values.broker.dataDir | quote }}
+            {{- with .Values.broker.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.broker.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: kafka
+              containerPort: {{ .Values.broker.kafkaPort }}
+              protocol: TCP
+            - name: raft
+              containerPort: {{ .Values.broker.raftPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.broker.metricsPort }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.broker.dataDir }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- if or (not .Values.persistence.enabled) .Values.extraVolumes }}
+      volumes:
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "jocko.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.labels }}
+        labels:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}

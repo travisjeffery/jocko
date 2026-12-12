@@ -1,0 +1,158 @@
+# Default values for the Jocko chart.
+# See charts/jocko/README.md for a walkthrough and operational notes.
+
+# Number of broker pods. Three is the smallest cluster that keeps Raft
+# quorum and replicated topics available when one pod or node is lost.
+# Broker IDs are derived from the StatefulSet ordinal (ordinal + 1), so
+# replicaCount also fixes the broker ID set: 1..replicaCount.
+replicaCount: 3
+
+image:
+  # Published multi-architecture image from the release workflow.
+  repository: ghcr.io/travisjeffery/jocko
+  # Defaults to the chart appVersion with a "v" prefix (v0.2.0) when empty.
+  tag: ""
+  # Optional immutable pin, e.g. "sha256:...". When set it takes precedence
+  # over the tag, so update or clear it together with the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# DNS suffix used to build each pod's advertised Kafka and Raft addresses:
+# <pod>.<headless-service>.<namespace>.svc.<clusterDomain>
+clusterDomain: cluster.local
+
+broker:
+  # Kafka wire-protocol port, embedded Raft controller port, and the HTTP
+  # port serving /metrics, /healthz and /readyz.
+  kafkaPort: 9092
+  raftPort: 9093
+  metricsPort: 9095
+  # Optional explicit cluster ID. Empty lets the bootstrap broker generate
+  # one and replicate it to the joining brokers.
+  clusterId: ""
+  # Defaults applied when topics are auto-created. Keep
+  # defaultReplicationFactor at or below replicaCount.
+  defaultPartitions: 3
+  defaultReplicationFactor: 3
+  # Mount path of the data volume inside the container. Matches the
+  # published image's VOLUME.
+  dataDir: /var/lib/jocko
+  # Extra `jocko broker` arguments, one list item per argument. This is the
+  # supported way to enable TLS, SASL and ACLs, for example:
+  #   extraArgs:
+  #     - --security-protocol=SASL_SSL
+  #     - --tls-cert=/etc/jocko/tls/tls.crt
+  #     - --tls-key=/etc/jocko/tls/tls.key
+  extraArgs: []
+  # Extra environment variables and envFrom sources, rendered verbatim.
+  env: []
+  envFrom: []
+
+# Client-facing Service. Kafka clients bootstrap against it, then follow
+# metadata to each pod's advertised DNS name, so clients must run inside
+# the cluster (or otherwise resolve the pod DNS names). Changing the type
+# to LoadBalancer does not by itself make the cluster usable externally.
+service:
+  type: ClusterIP
+  annotations: {}
+  labels: {}
+
+# Headless Service that gives every pod a stable DNS name for peer
+# discovery and advertised addresses.
+headlessService:
+  annotations: {}
+  labels: {}
+
+persistence:
+  enabled: true
+  # Empty uses the cluster's default StorageClass.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  annotations: {}
+  labels: {}
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 1Gi
+
+# Probes hit the metrics HTTP port. Note that /healthz and /readyz return
+# the same payload today: both report the process as up once the metrics
+# listener binds, which happens after the Raft node has started.
+probes:
+  startup:
+    initialDelaySeconds: 0
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 30
+    successThreshold: 1
+  readiness:
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 6
+    successThreshold: 1
+  liveness:
+    initialDelaySeconds: 0
+    periodSeconds: 20
+    timeoutSeconds: 2
+    failureThreshold: 3
+    successThreshold: 1
+
+# The broker handles SIGTERM and shuts down gracefully. Allow time for
+# in-flight requests and Raft hand-off before SIGKILL.
+terminationGracePeriodSeconds: 120
+
+podDisruptionBudget:
+  enabled: true
+  # With three brokers this keeps a Raft quorum during voluntary
+  # disruptions such as node drains.
+  maxUnavailable: 1
+
+# The broker never calls the Kubernetes API, so no ServiceAccount token is
+# mounted by default. Set a name only if sidecars you add need one.
+serviceAccountName: ""
+automountServiceAccountToken: false
+
+# The published image runs as root by default; these defaults run the
+# broker as an unprivileged user instead. fsGroup makes the kubelet set
+# the data volume's group ownership so that user can write to it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+podLabels: {}
+podAnnotations: {}
+
+nodeSelector: {}
+tolerations: []
+# When affinity is empty the chart renders a soft (preferred) pod
+# anti-affinity on kubernetes.io/hostname so brokers spread across nodes.
+# Set any affinity here to replace that default entirely.
+affinity: {}
+topologySpreadConstraints: []
+
+# Extra volumes and mounts, rendered verbatim. Use them with
+# broker.extraArgs for TLS certificates or a mounted TOML config file.
+extraVolumes: []
+extraVolumeMounts: []
