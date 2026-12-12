@@ -7,8 +7,10 @@ use kafka_protocol::records::{
     Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions,
 };
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -23,6 +25,10 @@ pub struct CleanupStats {
 
 /// Query filesystem disk usage percentage `(used / total) * 100.0` for Jocko's smart
 /// disk-percentage retention policy (`retention.disk.percent`).
+///
+/// Returns `None` when the usage cannot be determined, so disk-percentage
+/// retention is skipped on such a filesystem or platform.
+#[cfg(unix)]
 pub fn disk_usage_percent(path: &Path) -> Option<f64> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -34,6 +40,62 @@ pub fn disk_usage_percent(path: &Path) -> Option<f64> {
     let avail = stat.f_bavail as f64;
     let used = (total - avail).max(0.0);
     Some((used / total) * 100.0)
+}
+
+/// Query filesystem disk usage percentage `(used / total) * 100.0` for Jocko's smart
+/// disk-percentage retention policy (`retention.disk.percent`).
+///
+/// Returns `None` when the usage cannot be determined, so disk-percentage
+/// retention is skipped on such a filesystem or platform.
+#[cfg(windows)]
+pub fn disk_usage_percent(path: &Path) -> Option<f64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // `GetDiskFreeSpaceExW` from kernel32 reports the bytes available to the
+    // caller and the total bytes for the volume holding `path`, which mirrors
+    // the `f_bavail` and `f_blocks` figures used on Unix.
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_bytes_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free_bytes: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            &mut total_bytes,
+            &mut total_free_bytes,
+        )
+    };
+    if ok == 0 || total_bytes == 0 {
+        return None;
+    }
+    let total = total_bytes as f64;
+    let avail = free_bytes_available as f64;
+    let used = (total - avail).max(0.0);
+    Some((used / total) * 100.0)
+}
+
+/// Query filesystem disk usage percentage `(used / total) * 100.0` for Jocko's smart
+/// disk-percentage retention policy (`retention.disk.percent`).
+///
+/// Returns `None` when the usage cannot be determined, so disk-percentage
+/// retention is skipped on such a filesystem or platform.
+#[cfg(not(any(unix, windows)))]
+pub fn disk_usage_percent(_path: &Path) -> Option<f64> {
+    None
 }
 
 /// Delete closed (non-active) segments violating `retention.ms`, `retention.bytes`,
@@ -272,4 +334,33 @@ pub fn run_log_compaction(
     }
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disk_usage_percent;
+    use tempfile::TempDir;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn disk_usage_percent_for_existing_dir_is_in_range() {
+        let tmp = TempDir::new().unwrap();
+        let pct = disk_usage_percent(tmp.path()).expect("usage for an existing directory");
+        assert!((0.0..=100.0).contains(&pct), "usage out of range: {pct}");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn disk_usage_percent_for_missing_path_is_none() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("no-such-directory");
+        assert_eq!(disk_usage_percent(&missing), None);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    #[test]
+    fn disk_usage_percent_is_none_on_unsupported_platforms() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(disk_usage_percent(tmp.path()), None);
+    }
 }
