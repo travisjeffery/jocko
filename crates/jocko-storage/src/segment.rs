@@ -1,7 +1,8 @@
-use crate::batch::{BATCH_PREFIX_SIZE, BatchMeta, parse_batch_v2_header};
+use crate::batch::{BATCH_PREFIX_SIZE, BatchMeta, RECORD_BATCH_HEADER_SIZE, parse_batch_v2_header};
 use crate::error::{Result, StorageError};
 use crate::index::{OffsetIndex, TimeIndex};
 use bytes::{Bytes, BytesMut};
+use crc32c::crc32c;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,59 @@ use std::path::{Path, PathBuf};
 pub const LOG_SUFFIX: &str = ".log";
 pub const INDEX_SUFFIX: &str = ".index";
 pub const TIMEINDEX_SUFFIX: &str = ".timeindex";
+pub const RECOVERY_SUFFIX: &str = ".recovery";
+
+/// Magic header of a `.recovery` checkpoint sidecar (version 1).
+const RECOVERY_MAGIC: &[u8; 8] = b"JSGRCP01";
+/// Fixed checkpoint size: magic, seven 8-byte fields, then a CRC32C of all preceding bytes.
+const RECOVERY_LEN: usize = 8 + 7 * 8 + 4;
+
+/// Segment state captured at the last successful [`Segment::flush`].
+///
+/// The checkpoint is written only after the log and both indexes are synced, so a
+/// checkpoint whose recorded sizes still match the files on disk proves the segment
+/// reached that state cleanly and its body does not need a full CRC rescan on reopen.
+#[derive(Debug, Clone, Copy)]
+struct RecoveryCheckpoint {
+    size_bytes: u64,
+    next_offset: i64,
+    max_timestamp: i64,
+    max_timestamp_offset: i64,
+    bytes_since_last_index: u64,
+    index_bytes: u64,
+    timeindex_bytes: u64,
+}
+
+/// Segment state recovered without scanning batch bodies.
+#[derive(Debug, Clone, Copy)]
+struct FastRecovery {
+    next_offset: i64,
+    max_timestamp: i64,
+    max_timestamp_offset: i64,
+    bytes_since_last_index: u64,
+    from_checkpoint: bool,
+}
+
+fn read_checkpoint(path: &Path) -> Option<RecoveryCheckpoint> {
+    let raw = fs::read(path).ok()?;
+    if raw.len() != RECOVERY_LEN || &raw[..8] != RECOVERY_MAGIC {
+        return None;
+    }
+    let stored_crc = u32::from_be_bytes(raw[RECOVERY_LEN - 4..].try_into().ok()?);
+    if crc32c(&raw[..RECOVERY_LEN - 4]) != stored_crc {
+        return None;
+    }
+    let field = |idx: usize| -> Option<[u8; 8]> { raw[8 + idx * 8..16 + idx * 8].try_into().ok() };
+    Some(RecoveryCheckpoint {
+        size_bytes: u64::from_be_bytes(field(0)?),
+        next_offset: i64::from_be_bytes(field(1)?),
+        max_timestamp: i64::from_be_bytes(field(2)?),
+        max_timestamp_offset: i64::from_be_bytes(field(3)?),
+        bytes_since_last_index: u64::from_be_bytes(field(4)?),
+        index_bytes: u64::from_be_bytes(field(5)?),
+        timeindex_bytes: u64::from_be_bytes(field(6)?),
+    })
+}
 
 pub fn segment_stem(base_offset: i64) -> String {
     format!("{base_offset:020}")
@@ -26,6 +80,8 @@ pub struct Segment {
     pub bytes_since_last_index: u64,
     index_interval_bytes: u64,
     log_path: PathBuf,
+    recovery_path: PathBuf,
+    has_checkpoint: bool,
     file: File,
     offset_index: OffsetIndex,
     time_index: TimeIndex,
@@ -51,6 +107,7 @@ impl Segment {
         let log_path = dir.join(format!("{stem}{LOG_SUFFIX}"));
         let index_path = dir.join(format!("{stem}{INDEX_SUFFIX}"));
         let timeindex_path = dir.join(format!("{stem}{TIMEINDEX_SUFFIX}"));
+        let recovery_path = dir.join(format!("{stem}{RECOVERY_SUFFIX}"));
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -67,9 +124,36 @@ impl Segment {
         let mut max_timestamp_offset = base_offset;
         let mut valid_pos = 0u64;
         let mut bytes_since_last_index = 0u64;
+        let mut has_checkpoint = false;
 
-        if file_len > 0 {
-            // Validate frames on open and rebuild indexes cleanly if empty/stale or after crash.
+        if file_len == 0 {
+            let _ = fs::remove_file(&recovery_path);
+        } else if let Some(fast) = Self::try_fast_recovery(
+            dir,
+            base_offset,
+            &mut file,
+            file_len,
+            &offset_index,
+            &time_index,
+            &recovery_path,
+        )? {
+            // Clean checkpoint or closed segment: batch bodies before the last
+            // indexed position were not read. The tail was still CRC-validated.
+            next_offset = fast.next_offset;
+            max_timestamp = fast.max_timestamp;
+            max_timestamp_offset = fast.max_timestamp_offset;
+            bytes_since_last_index = fast.bytes_since_last_index;
+            valid_pos = file_len;
+            has_checkpoint = fast.from_checkpoint;
+            if !has_checkpoint {
+                // Drop any stale checkpoint so later appends can never
+                // coincidentally match the state it vouches for.
+                let _ = fs::remove_file(&recovery_path);
+            }
+            file.seek(SeekFrom::End(0))?;
+        } else {
+            // Full scan: validate every frame and rebuild indexes if empty/stale or after crash.
+            let _ = fs::remove_file(&recovery_path);
             let mut raw = Vec::with_capacity(file_len as usize);
             file.seek(SeekFrom::Start(0))?;
             file.read_to_end(&mut raw)?;
@@ -139,14 +223,229 @@ impl Segment {
             bytes_since_last_index,
             index_interval_bytes: index_interval_bytes.max(1),
             log_path,
+            recovery_path,
+            has_checkpoint,
             file,
             offset_index,
             time_index,
         })
     }
 
+    /// Whether a segment with a higher base offset exists in `dir`, which makes
+    /// this segment closed (no longer appended to except after truncation).
+    fn has_successor(dir: &Path, base_offset: i64) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            name.strip_suffix(LOG_SUFFIX)
+                .and_then(|stem| stem.parse::<i64>().ok())
+                .is_some_and(|other| other > base_offset)
+        })
+    }
+
+    /// CRC-validate the batches in `file[tail_pos..file_len]` and confirm they form
+    /// a contiguous chain ending exactly at `expected_next_offset`.
+    fn validate_tail(
+        file: &mut File,
+        tail_pos: u64,
+        file_len: u64,
+        expected_next_offset: i64,
+    ) -> Result<bool> {
+        if tail_pos >= file_len {
+            return Ok(false);
+        }
+        let mut raw = Vec::with_capacity((file_len - tail_pos) as usize);
+        file.seek(SeekFrom::Start(tail_pos))?;
+        file.read_to_end(&mut raw)?;
+        let mut pos = 0usize;
+        let mut expected_base: Option<i64> = None;
+        while pos + BATCH_PREFIX_SIZE <= raw.len() {
+            let slice = &raw[pos..];
+            let batch_len = i32::from_be_bytes([slice[8], slice[9], slice[10], slice[11]]);
+            if batch_len < 0 {
+                return Ok(false);
+            }
+            let total_len = BATCH_PREFIX_SIZE + batch_len as usize;
+            if pos + total_len > raw.len() {
+                return Ok(false);
+            }
+            match parse_batch_v2_header(&slice[..total_len], true) {
+                Ok(meta) => {
+                    if expected_base.is_some_and(|base| meta.base_offset != base) {
+                        return Ok(false);
+                    }
+                    expected_base = Some(meta.next_offset());
+                    pos += total_len;
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(pos == raw.len() && expected_base == Some(expected_next_offset))
+    }
+
+    /// Recover segment state without reading batch bodies, or return `None` to
+    /// fall back to a full scan. Fast recovery needs a populated offset index and
+    /// either a checkpoint matching the files exactly (clean shutdown or flush),
+    /// or a successor segment (this segment is closed). The region from the last
+    /// indexed position to EOF is always CRC-validated, so a torn or corrupt
+    /// tail still falls back to the full scan, which truncates it.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_recovery(
+        dir: &Path,
+        base_offset: i64,
+        file: &mut File,
+        file_len: u64,
+        offset_index: &OffsetIndex,
+        time_index: &TimeIndex,
+        recovery_path: &Path,
+    ) -> Result<Option<FastRecovery>> {
+        if offset_index.is_empty() {
+            return Ok(None);
+        }
+
+        if let Some(cp) = read_checkpoint(recovery_path) {
+            let index_bytes = fs::metadata(offset_index.path())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let timeindex_bytes = fs::metadata(time_index.path())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if cp.size_bytes == file_len
+                && cp.next_offset > base_offset
+                && cp.index_bytes == index_bytes
+                && cp.timeindex_bytes == timeindex_bytes
+            {
+                let tail_pos = offset_index.lookup(cp.next_offset - 1);
+                if Self::validate_tail(file, tail_pos, file_len, cp.next_offset)? {
+                    return Ok(Some(FastRecovery {
+                        next_offset: cp.next_offset,
+                        max_timestamp: cp.max_timestamp,
+                        max_timestamp_offset: cp.max_timestamp_offset,
+                        bytes_since_last_index: cp.bytes_since_last_index,
+                        from_checkpoint: true,
+                    }));
+                }
+            }
+            // A checkpoint that does not match means the segment changed after
+            // the last flush, so an active segment must be fully scanned. A
+            // closed segment may still use the header walk below.
+            if !Self::has_successor(dir, base_offset) {
+                return Ok(None);
+            }
+        } else if !Self::has_successor(dir, base_offset) {
+            return Ok(None);
+        }
+
+        // Closed segment without a usable checkpoint: walk only the fixed-size
+        // batch headers, seeking over bodies, then CRC-validate the tail.
+        let mut header = [0u8; RECORD_BATCH_HEADER_SIZE];
+        let mut pos = 0u64;
+        let mut next_offset = base_offset;
+        let mut max_timestamp = -1i64;
+        let mut max_timestamp_offset = base_offset;
+        let tail_pos = loop {
+            if pos + RECORD_BATCH_HEADER_SIZE as u64 > file_len {
+                return Ok(None);
+            }
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut header)?;
+            let batch_base = i64::from_be_bytes(header[0..8].try_into().unwrap());
+            let batch_len = i32::from_be_bytes(header[8..12].try_into().unwrap());
+            let magic = header[16] as i8;
+            let last_offset_delta = i32::from_be_bytes(header[23..27].try_into().unwrap());
+            let batch_max_ts = i64::from_be_bytes(header[35..43].try_into().unwrap());
+            if batch_base != next_offset
+                || magic != 2
+                || batch_len < (RECORD_BATCH_HEADER_SIZE - BATCH_PREFIX_SIZE) as i32
+                || last_offset_delta < 0
+            {
+                return Ok(None);
+            }
+            let total_len = BATCH_PREFIX_SIZE as u64 + batch_len as u64;
+            if pos + total_len > file_len {
+                return Ok(None);
+            }
+            if batch_max_ts > max_timestamp {
+                max_timestamp = batch_max_ts;
+                max_timestamp_offset = batch_base + last_offset_delta as i64;
+            }
+            next_offset = batch_base + last_offset_delta as i64 + 1;
+            pos += total_len;
+            if pos == file_len {
+                break offset_index.lookup(next_offset - 1);
+            }
+        };
+        // The last indexed position must land on a batch boundary the header
+        // walk actually visited, which `validate_tail` confirms by parsing the
+        // chain from there to the expected next offset.
+        if !Self::validate_tail(file, tail_pos, file_len, next_offset)? {
+            return Ok(None);
+        }
+        Ok(Some(FastRecovery {
+            next_offset,
+            max_timestamp,
+            max_timestamp_offset,
+            bytes_since_last_index: file_len - tail_pos,
+            from_checkpoint: false,
+        }))
+    }
+
+    /// Remove the on-disk checkpoint once, when the segment first changes after
+    /// it was written, so later data can never coincidentally match it.
+    fn invalidate_checkpoint(&mut self) {
+        if self.has_checkpoint {
+            let _ = fs::remove_file(&self.recovery_path);
+            self.has_checkpoint = false;
+        }
+    }
+
+    fn write_checkpoint(&mut self) -> Result<()> {
+        let cp = RecoveryCheckpoint {
+            size_bytes: self.size_bytes,
+            next_offset: self.next_offset,
+            max_timestamp: self.max_timestamp,
+            max_timestamp_offset: self.max_timestamp_offset,
+            bytes_since_last_index: self.bytes_since_last_index,
+            index_bytes: fs::metadata(self.offset_index.path())?.len(),
+            timeindex_bytes: fs::metadata(self.time_index.path())?.len(),
+        };
+        let mut raw = Vec::with_capacity(RECOVERY_LEN);
+        raw.extend_from_slice(RECOVERY_MAGIC);
+        for value in [
+            cp.size_bytes.to_be_bytes(),
+            cp.next_offset.to_be_bytes(),
+            cp.max_timestamp.to_be_bytes(),
+            cp.max_timestamp_offset.to_be_bytes(),
+            cp.bytes_since_last_index.to_be_bytes(),
+            cp.index_bytes.to_be_bytes(),
+            cp.timeindex_bytes.to_be_bytes(),
+        ] {
+            raw.extend_from_slice(&value);
+        }
+        let crc = crc32c(&raw);
+        raw.extend_from_slice(&crc.to_be_bytes());
+
+        let mut tmp_os = self.recovery_path.clone().into_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut tmp = File::create(&tmp_path)?;
+            tmp.write_all(&raw)?;
+            tmp.sync_data()?;
+        }
+        fs::rename(&tmp_path, &self.recovery_path)?;
+        self.has_checkpoint = true;
+        Ok(())
+    }
+
     /// Append a validated, offset-patched RecordBatch v2 frame to this segment.
     pub fn append(&mut self, frame: &[u8], meta: &BatchMeta) -> Result<u64> {
+        self.invalidate_checkpoint();
         let position = self.size_bytes;
         self.file.seek(SeekFrom::End(0))?;
         self.file.write_all(frame)?;
@@ -324,6 +623,7 @@ impl Segment {
         if target_offset >= self.next_offset {
             return Ok(());
         }
+        self.invalidate_checkpoint();
         if target_offset <= self.base_offset {
             self.file.set_len(0)?;
             self.file.seek(SeekFrom::Start(0))?;
@@ -369,6 +669,9 @@ impl Segment {
         self.file.sync_data()?;
         self.offset_index.flush()?;
         self.time_index.flush()?;
+        // Only after the log and indexes are durable may the checkpoint vouch
+        // for this exact state on the next open.
+        self.write_checkpoint()?;
         Ok(())
     }
 
@@ -376,6 +679,7 @@ impl Segment {
         let _ = fs::remove_file(&self.log_path);
         let _ = fs::remove_file(self.offset_index.path());
         let _ = fs::remove_file(self.time_index.path());
+        let _ = fs::remove_file(&self.recovery_path);
         Ok(())
     }
 

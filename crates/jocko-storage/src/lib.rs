@@ -307,4 +307,146 @@ mod tests {
         assert_eq!(log2.log_end_offset(), 2);
         assert_eq!(log2.high_watermark(), 2);
     }
+
+    fn flip_byte(path: &std::path::Path, offset: u64) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        let mut byte = [0u8; 1];
+        f.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(&byte).unwrap();
+    }
+
+    fn segment_log_path(dir: &std::path::Path, base_offset: i64) -> std::path::PathBuf {
+        dir.join(format!("{base_offset:020}.log"))
+    }
+
+    /// Append `count` single-record batches with ~100-byte values, indexing every batch.
+    fn append_indexed_batches(log: &PartitionLog, count: i64, first_ts: i64) -> usize {
+        let payload = vec![b'x'; 100];
+        let mut frame_len = 0usize;
+        for i in 0..count {
+            let batch = encode_simple_batch(
+                &[(Some(b"k"), Some(payload.as_slice()))],
+                first_ts + i,
+                Compression::None,
+            )
+            .unwrap();
+            frame_len = batch.len();
+            log.append_client_batches(&batch, 1, true).unwrap();
+        }
+        frame_len
+    }
+
+    fn dense_index_config() -> LogConfig {
+        LogConfig {
+            index_interval_bytes: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn closed_segment_reopen_skips_body_scan() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 4, 1000);
+        log.force_roll_segment().unwrap();
+        append_indexed_batches(&log, 1, 2000);
+        log.flush().unwrap();
+        let closed_path = segment_log_path(tmp.path(), 0);
+        let closed_len = std::fs::metadata(&closed_path).unwrap().len();
+        drop(log);
+
+        // Corrupt a byte inside the first batch's records (past its 61-byte
+        // header) of the closed segment. A full CRC scan would truncate the
+        // segment there; fast recovery must not read that body at all.
+        flip_byte(&closed_path, 100);
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_end_offset(), 5);
+        assert_eq!(std::fs::metadata(&closed_path).unwrap().len(), closed_len);
+    }
+
+    #[test]
+    fn closed_segment_without_checkpoint_reopen_skips_body_scan() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 4, 1000);
+        log.force_roll_segment().unwrap();
+        append_indexed_batches(&log, 1, 2000);
+        drop(log);
+
+        // Simulate a segment written before checkpoints existed.
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "recovery") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let closed_path = segment_log_path(tmp.path(), 0);
+        let closed_len = std::fs::metadata(&closed_path).unwrap().len();
+        flip_byte(&closed_path, 100);
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_end_offset(), 5);
+        assert_eq!(std::fs::metadata(&closed_path).unwrap().len(), closed_len);
+    }
+
+    #[test]
+    fn clean_shutdown_active_segment_reopen_skips_body_scan() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 4, 1000);
+        // Flush records the clean state a graceful shutdown leaves behind.
+        log.flush().unwrap();
+        drop(log);
+
+        flip_byte(&segment_log_path(tmp.path(), 0), 100);
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_end_offset(), 4);
+    }
+
+    #[test]
+    fn tail_corruption_in_active_segment_is_still_truncated() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        let frame_len = append_indexed_batches(&log, 4, 1000) as u64;
+        log.flush().unwrap();
+        drop(log);
+
+        // Corrupt the last batch: even with a clean checkpoint, the tail is
+        // CRC-validated on open and the corrupt batch is truncated.
+        let path = segment_log_path(tmp.path(), 0);
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(file_len, frame_len * 4);
+        flip_byte(&path, file_len - 1);
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_end_offset(), 3);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), frame_len * 3);
+    }
+
+    #[test]
+    fn unclean_active_segment_corruption_is_still_truncated() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        let frame_len = append_indexed_batches(&log, 4, 1000) as u64;
+        // No flush: no checkpoint vouches for this segment, so reopening must
+        // fully scan it and truncate at the first corrupt batch.
+        drop(log);
+
+        let path = segment_log_path(tmp.path(), 0);
+        flip_byte(&path, frame_len + 100);
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_end_offset(), 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), frame_len);
+    }
 }
