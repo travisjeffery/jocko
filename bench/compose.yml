@@ -1,0 +1,69 @@
+# Benchmark deployments. Brokers and the load generator run on a private
+# Compose network with no published ports. Data directories are tmpfs, so
+# `docker compose down -v` removes all state. Only one broker service runs
+# at a time; see run.py.
+name: ${BENCH_PROJECT:-jocko-bench}
+
+x-limits: &limits
+  cpus: "${BENCH_CPUS:-4}"
+  mem_limit: "${BENCH_MEM:-4g}"
+
+services:
+  jocko:
+    <<: *limits
+    image: ${JOCKO_BENCH_IMAGE:-jocko-bench-jocko:latest}
+    pull_policy: never
+    command:
+      - broker
+      - --id=1
+      - --data-dir=/var/lib/jocko
+      - --broker-addr=0.0.0.0:9092
+      - --advertised-addr=jocko:9092
+      - --raft-addr=0.0.0.0:9093
+      - --advertised-raft-addr=jocko:9093
+      - --metrics-addr=0.0.0.0:9095
+      - --bootstrap
+    tmpfs:
+      - /var/lib/jocko
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9095/readyz"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  kafka:
+    <<: *limits
+    # Pinned tag and digest; matches compat/kafka-cli.
+    # yamllint disable-line rule:line-length
+    image: docker.io/apache/kafka:4.0.2@sha256:836cafdad9f4825880d7cf1d5a21202915ae2527bd0ef1c3600c526ed7814d1f
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+      - /var/lib/kafka/data
+
+  loadgen:
+    <<: *limits
+    # yamllint disable-line rule:line-length
+    image: docker.io/apache/kafka:4.0.2@sha256:836cafdad9f4825880d7cf1d5a21202915ae2527bd0ef1c3600c526ed7814d1f
+    tmpfs:
+      - /etc/kafka/secrets
+      - /mnt/shared/config
+      - /var/lib/kafka/data
+    entrypoint: ["sh", "-c", "sleep infinity"]
+
+networks:
+  default:
+    internal: true
