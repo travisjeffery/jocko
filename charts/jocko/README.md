@@ -47,12 +47,13 @@ helm test jocko -n jocko
 ```
 
 The chart defaults to the published multi-architecture image
-`ghcr.io/travisjeffery/jocko:v0.2.0` (chart `appVersion` 0.2.0). To pin
-the exact image by digest as well:
+`ghcr.io/travisjeffery/jocko:v0.3.0` (chart `appVersion` 0.3.0). To pin
+an exact image digest as well (replace `<digest>` with the published
+multi-arch digest for the tag from GHCR):
 
 ```bash
 helm install jocko charts/jocko --namespace jocko --create-namespace \
-  --set image.digest=sha256:acc9df2138a621ab9434dae9c1d3a3c90c7ea7ff4488c2021ce9cbe128c89cbd
+  --set image.digest=sha256:<digest>
 ```
 
 ## Connect a client
@@ -77,7 +78,7 @@ Quick check with the bundled CLI in a throwaway pod:
 
 ```bash
 kubectl run jocko-client --rm -it -n jocko \
-  --image=ghcr.io/travisjeffery/jocko:v0.2.0 --restart=Never -- \
+  --image=ghcr.io/travisjeffery/jocko:v0.3.0 --restart=Never -- \
   cluster describe --broker-addr jocko:9092
 ```
 

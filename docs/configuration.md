@@ -91,10 +91,10 @@ For Docker Compose, see [`docker-compose.yml`](../docker-compose.yml) and [`_exa
 
 ## Run with Docker (Published Image)
 
-Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to the GitHub Container Registry. Stable releases publish versioned tags (`v0.2.0`, `0.2.0`, `0.2`) and `latest`:
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to the GitHub Container Registry. Stable releases publish versioned tags (`v0.3.0`, `0.3.0`, `0.3`) and `latest`:
 
 ```bash
-docker pull ghcr.io/travisjeffery/jocko:v0.2.0
+docker pull ghcr.io/travisjeffery/jocko:v0.3.0
 # or
 docker pull ghcr.io/travisjeffery/jocko:latest
 ```
@@ -107,7 +107,7 @@ Run a single broker, publishing the Kafka and metrics ports and persisting data 
 docker run -d --name jocko \
   -p 9092:9092 -p 9095:9095 \
   -v jocko-data:/var/lib/jocko \
-  ghcr.io/travisjeffery/jocko:v0.2.0 \
+  ghcr.io/travisjeffery/jocko:v0.3.0 \
   broker --id 1 --data-dir /var/lib/jocko \
   --broker-addr 0.0.0.0:9092 \
   --advertised-addr 127.0.0.1:9092 \
@@ -132,11 +132,11 @@ To run the 3-node cluster from [`docker-compose.yml`](../docker-compose.yml) wit
 ```yaml
 services:
   jocko-1:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
   jocko-2:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
   jocko-3:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
 ```
 
 ```bash
