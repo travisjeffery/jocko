@@ -176,25 +176,26 @@ impl ProducerStateStore {
             return Ok(());
         }
 
-        // Same epoch: check 5-batch duplicate window first.
-        for prev in &entry.recent_batches {
-            if prev.base_sequence == base_sequence && prev.last_sequence == last_sequence {
-                return Err(StorageError::DuplicateSequenceNumber {
-                    base_offset: prev.base_offset,
-                    last_offset: prev.last_offset,
-                    timestamp: prev.timestamp,
-                });
-            }
-        }
-
+        // Same epoch: fast-path check for the next expected in-order sequence first,
+        // avoiding a 5-entry scan on the common non-duplicate path.
         if let Some(last) = entry.recent_batches.back() {
             let expected = Self::next_sequence(last.last_sequence);
-            if base_sequence != expected {
-                return Err(StorageError::OutOfOrderSequenceNumber {
-                    expected,
-                    actual: base_sequence,
-                });
+            if base_sequence == expected {
+                return Ok(());
             }
+            for prev in &entry.recent_batches {
+                if prev.base_sequence == base_sequence && prev.last_sequence == last_sequence {
+                    return Err(StorageError::DuplicateSequenceNumber {
+                        base_offset: prev.base_offset,
+                        last_offset: prev.last_offset,
+                        timestamp: prev.timestamp,
+                    });
+                }
+            }
+            return Err(StorageError::OutOfOrderSequenceNumber {
+                expected,
+                actual: base_sequence,
+            });
         }
 
         Ok(())

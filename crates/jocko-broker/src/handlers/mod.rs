@@ -8,7 +8,9 @@ use crate::broker::BrokerState;
 use crate::metrics::ConnectionMetrics;
 use crate::protocol_versions::{advertised_api_versions, is_supported};
 use bytes::{BufMut, Bytes, BytesMut};
+use jocko_raft::ClusterMetadata;
 use jocko_security::{Principal, SaslMechanism, SaslServerSession, SaslStepOutput};
+use jocko_storage::PartitionLog;
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::{
     AddOffsetsToTxnRequest, AddPartitionsToTxnRequest, AlterClientQuotasRequest,
@@ -42,7 +44,63 @@ pub struct RequestContext {
     pub correlation_id: i32,
 }
 
-/// Mutable per-connection security & SASL state.
+const MAX_CACHED_CONN_LOGS: usize = 16;
+
+/// Lock-free epoch-validated per-connection partition log cache.
+pub struct ConnectionLogCache {
+    epoch: u64,
+    entries: Vec<(String, i32, PartitionLog)>,
+}
+
+impl Default for ConnectionLogCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConnectionLogCache {
+    pub fn new() -> Self {
+        Self {
+            epoch: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get_or_open(
+        &mut self,
+        broker: &BrokerState,
+        topic: &str,
+        partition: i32,
+    ) -> anyhow::Result<&PartitionLog> {
+        let cur_epoch = broker.log_lookup_epoch();
+        if self.epoch != cur_epoch {
+            self.entries.clear();
+            self.epoch = cur_epoch;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(t, p, _)| *p == partition && t == topic)
+        {
+            return Ok(&self.entries[pos].2);
+        }
+        // Load epoch BEFORE opening so any concurrent registration/removal invalidates cleanly.
+        let snap_epoch = broker.log_lookup_epoch();
+        let log = broker.open_or_get_log(topic, partition)?;
+        if snap_epoch != self.epoch {
+            self.entries.clear();
+            self.epoch = snap_epoch;
+        }
+        if self.entries.len() >= MAX_CACHED_CONN_LOGS {
+            self.entries.remove(0);
+        }
+        self.entries.push((topic.to_string(), partition, log));
+        Ok(&self.entries[self.entries.len() - 1].2)
+    }
+}
+
+/// Mutable per-connection security, SASL, and lock-free lookup cache state.
 pub struct ConnectionState {
     pub client_host: StrBytes,
     pub principal: Arc<Principal>,
@@ -50,12 +108,43 @@ pub struct ConnectionState {
     pub sasl_session: Option<SaslServerSession>,
     /// True after `SaslHandshake` v0 (bare SASL frames instead of `SaslAuthenticate` RPCs).
     pub sasl_bare_mode: bool,
+    pub cached_meta: Option<(u64, Arc<ClusterMetadata>)>,
+    pub cached_logs: ConnectionLogCache,
+}
+
+impl ConnectionState {
+    pub fn new(client_host: StrBytes, principal: Arc<Principal>, authenticated: bool) -> Self {
+        Self {
+            client_host,
+            principal,
+            authenticated,
+            sasl_session: None,
+            sasl_bare_mode: false,
+            cached_meta: None,
+            cached_logs: ConnectionLogCache::new(),
+        }
+    }
+
+    /// Refresh `self.cached_meta` only when the cluster metadata epoch has advanced.
+    #[inline]
+    pub fn ensure_metadata(&mut self, broker: &BrokerState) {
+        let cur_epoch = broker.metadata_epoch();
+        if let Some((epoch, _)) = self.cached_meta
+            && epoch == cur_epoch
+        {
+            return;
+        }
+        let snap = broker.metadata_snapshot();
+        self.cached_meta = Some((cur_epoch, snap));
+    }
 }
 
 /// Outcome of dispatching a single framed Kafka wire request.
 pub enum DispatchResult {
     /// Send this framed response payload (already prefixed with the 4-byte Kafka length).
     Reply(Bytes),
+    /// Framed response has already been appended directly to the connection's `pending_out` buffer.
+    ReplyInPendingOut,
     /// Send a framed `FetchResponse` plan (already length-prefixed; eligible for zero-copy `sendfile`).
     FetchPlan(messaging::FetchWirePlan),
     /// Produce with `acks == 0` expects NO response on the wire.
@@ -103,6 +192,7 @@ pub async fn dispatch_request(
     broker: &Arc<BrokerState>,
     conn: &mut ConnectionState,
     conn_metrics: &mut ConnectionMetrics,
+    pending_out: &mut BytesMut,
     mut raw_frame: BytesMut,
 ) -> anyhow::Result<DispatchResult> {
     // Handle SASL v0 bare framing (after SaslHandshake v0).
@@ -165,21 +255,24 @@ pub async fn dispatch_request(
             api_version,
             req_header_ver,
             &mut raw_frame,
+            pending_out,
         )
         .await
         {
-            Ok((acks, correlation_id, records, bytes, resp)) => {
-                produce_records = records;
-                produce_bytes = bytes;
-                if acks == 0 {
+            Ok(outcome) => {
+                produce_records = outcome.records;
+                produce_bytes = outcome.bytes;
+                if outcome.acks == 0 {
                     Ok(DispatchResult::NoReply)
-                } else {
+                } else if let Some(resp) = outcome.fallback_resp {
                     Ok(DispatchResult::Reply(encode_response(
                         ApiKey::Produce,
                         api_version,
-                        correlation_id,
+                        outcome.correlation_id,
                         &resp,
                     )?))
+                } else {
+                    Ok(DispatchResult::ReplyInPendingOut)
                 }
             }
             Err(e) => Err(e),
@@ -253,7 +346,7 @@ pub async fn dispatch_request(
         }
         ApiKey::Fetch => {
             let req = FetchRequest::decode(&mut cursor, api_version)?;
-            let plan = messaging::handle_fetch_plan(broker, &ctx, req).await?;
+            let plan = messaging::handle_fetch_plan(broker, conn, &ctx, req).await?;
             Ok(DispatchResult::FetchPlan(plan))
         }
         ApiKey::ListOffsets => {

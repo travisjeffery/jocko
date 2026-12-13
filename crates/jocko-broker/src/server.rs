@@ -19,6 +19,11 @@ const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
 const READ_BUF_CAPACITY: usize = 128 * 1024;
 /// Minimum spare capacity reserved before reading from the socket.
 const READ_BUF_MIN_SPARE: usize = 32 * 1024;
+/// Maximum number of pipelined replies coalesced into a single `write_all` when additional
+/// complete frames are already buffered in `read_buf`.
+const MAX_COALESCED_REPLIES: usize = 8;
+/// Maximum byte length of coalesced pipelined replies before flushing immediately.
+const MAX_COALESCED_BYTES: usize = 8 * 1024;
 
 /// Minimum file payload size to use `sendfile()` instead of a single buffered `write_all`.
 #[cfg(target_os = "linux")]
@@ -211,13 +216,11 @@ pub async fn serve_kafka_listener(
                                 let peer_principal = extract_peer_principal(tls_stream.get_ref().1)
                                     .unwrap_or_else(Principal::anonymous);
                                 let authenticated = !broker.config.security_protocol.requires_sasl();
-                                let conn = ConnectionState {
+                                let conn = ConnectionState::new(
                                     client_host,
-                                    principal: Arc::new(peer_principal),
+                                    Arc::new(peer_principal),
                                     authenticated,
-                                    sasl_session: None,
-                                    sasl_bare_mode: false,
-                                };
+                                );
                                 let _ = run_connection(tls_stream, broker.clone(), conn, sd).await;
                             }
                             Err(e) => {
@@ -226,13 +229,11 @@ pub async fn serve_kafka_listener(
                         }
                     } else {
                         let authenticated = !broker.config.security_protocol.requires_sasl();
-                        let conn = ConnectionState {
+                        let conn = ConnectionState::new(
                             client_host,
-                            principal: Arc::new(Principal::anonymous()),
+                            Arc::new(Principal::anonymous()),
                             authenticated,
-                            sasl_session: None,
-                            sasl_bare_mode: false,
-                        };
+                        );
                         let _ = run_connection(stream, broker.clone(), conn, sd).await;
                     }
                     broker.metrics.active_connections.dec();
@@ -289,6 +290,15 @@ async fn read_next_frame<S: AsyncRead + Unpin>(
     Ok(Some(buf.split_to(frame_len)))
 }
 
+#[inline]
+fn has_complete_frame(buf: &BytesMut) -> bool {
+    if buf.len() < 4 {
+        return false;
+    }
+    let frame_len = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    frame_len >= 0 && (frame_len as usize) <= MAX_FRAME_SIZE && buf.len() >= 4 + frame_len as usize
+}
+
 async fn run_connection<S>(
     mut stream: S,
     broker: Arc<BrokerState>,
@@ -299,14 +309,33 @@ where
     S: FrameTransport,
 {
     let mut read_buf = BytesMut::with_capacity(READ_BUF_CAPACITY);
+    let mut pending_out = BytesMut::with_capacity(1024);
+    let mut pending_replies = 0usize;
     let mut conn_metrics = broker.metrics.new_connection_metrics();
     loop {
+        if !pending_out.is_empty() && !has_complete_frame(&read_buf) {
+            stream.write_framed(&pending_out).await?;
+            pending_out.clear();
+            pending_replies = 0;
+        }
+
         let Some(payload) = read_next_frame(&mut stream, &mut read_buf, &mut shutdown).await?
         else {
+            if !pending_out.is_empty() {
+                stream.write_framed(&pending_out).await?;
+            }
             return Ok(());
         };
 
-        let frame = match dispatch_request(&broker, &mut conn, &mut conn_metrics, payload).await {
+        let frame = match dispatch_request(
+            &broker,
+            &mut conn,
+            &mut conn_metrics,
+            &mut pending_out,
+            payload,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(client_host = %conn.client_host, "kafka dispatch error: {e}");
@@ -315,13 +344,46 @@ where
         };
         match frame {
             DispatchResult::Reply(reply) => {
-                stream.write_framed(&reply).await?;
+                let more_ready = has_complete_frame(&read_buf);
+                if pending_out.is_empty() && !more_ready {
+                    stream.write_framed(&reply).await?;
+                } else {
+                    pending_out.extend_from_slice(&reply);
+                    pending_replies += 1;
+                    if !more_ready
+                        || pending_replies >= MAX_COALESCED_REPLIES
+                        || pending_out.len() >= MAX_COALESCED_BYTES
+                    {
+                        stream.write_framed(&pending_out).await?;
+                        pending_out.clear();
+                        pending_replies = 0;
+                    }
+                }
+            }
+            DispatchResult::ReplyInPendingOut => {
+                pending_replies += 1;
+                if !has_complete_frame(&read_buf)
+                    || pending_replies >= MAX_COALESCED_REPLIES
+                    || pending_out.len() >= MAX_COALESCED_BYTES
+                {
+                    stream.write_framed(&pending_out).await?;
+                    pending_out.clear();
+                    pending_replies = 0;
+                }
             }
             DispatchResult::FetchPlan(plan) => {
+                if !pending_out.is_empty() {
+                    stream.write_framed(&pending_out).await?;
+                    pending_out.clear();
+                    pending_replies = 0;
+                }
                 stream.write_fetch_plan(&plan).await?;
             }
             DispatchResult::NoReply => {}
             DispatchResult::CloseWithReply(reply) => {
+                if !pending_out.is_empty() {
+                    let _ = stream.write_framed(&pending_out).await;
+                }
                 let _ = stream.write_framed(&reply).await;
                 return Ok(());
             }

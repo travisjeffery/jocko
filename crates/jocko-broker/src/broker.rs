@@ -33,6 +33,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
@@ -59,6 +60,7 @@ pub struct BrokerState {
     pub raft: RaftController,
     pub logs: DashMap<(String, i32), PartitionLog>,
     log_lookup: RwLock<HashMap<String, Vec<Option<PartitionLog>>>>,
+    log_lookup_epoch: AtomicU64,
     pub groups: GroupCoordinator,
     pub kip848: Kip848Coordinator,
     pub txns: TransactionCoordinator,
@@ -89,6 +91,7 @@ impl BrokerState {
             slots[idx] = Some(log.clone());
         }
         self.logs.insert((topic, partition), log);
+        self.log_lookup_epoch.fetch_add(1, Ordering::Release);
     }
 
     fn unregister_log(&self, key: &(String, i32)) -> Option<PartitionLog> {
@@ -104,7 +107,16 @@ impl BrokerState {
                 }
             }
         }
-        self.logs.remove(key).map(|(_, log)| log)
+        let removed = self.logs.remove(key).map(|(_, log)| log);
+        self.log_lookup_epoch.fetch_add(1, Ordering::Release);
+        removed
+    }
+
+    /// Monotonic epoch incremented after every partition log registration or removal.
+    /// Callers caching `PartitionLog` handles must load this epoch BEFORE calling `open_or_get_log`.
+    #[inline]
+    pub fn log_lookup_epoch(&self) -> u64 {
+        self.log_lookup_epoch.load(Ordering::Acquire)
     }
 
     /// Open or fetch the local `PartitionLog` for `(topic, partition)`.
@@ -780,6 +792,7 @@ impl BrokerState {
         lookup
     }
 
+    #[inline]
     pub fn authorize(
         &self,
         principal: &Principal,
@@ -1103,6 +1116,11 @@ impl BrokerState {
     pub fn metadata_snapshot(&self) -> Arc<ClusterMetadata> {
         self.raft.metadata_arc()
     }
+
+    #[inline]
+    pub fn metadata_epoch(&self) -> u64 {
+        self.raft.metadata_epoch()
+    }
 }
 
 pub fn acl_record_to_binding(r: &AclRecord) -> AclBinding {
@@ -1200,6 +1218,7 @@ impl Broker {
             raft,
             logs: DashMap::new(),
             log_lookup: RwLock::new(HashMap::new()),
+            log_lookup_epoch: AtomicU64::new(1),
             groups,
             kip848,
             txns,

@@ -1,6 +1,6 @@
 use crate::broker::BrokerState;
 use crate::fetch_session::{CachedFetchPartition, FetchPartitionKey};
-use crate::handlers::{ConnectionState, RequestContext};
+use crate::handlers::{ConnectionLogCache, ConnectionState, RequestContext};
 use crate::protocol_versions::advertised_api_versions;
 use bytes::{BufMut, Bytes, BytesMut};
 use jocko_security::{AclOperation, ResourceType};
@@ -634,11 +634,37 @@ struct ParsedProduceFrame {
     topics: Vec<ParsedProduceTopic>,
 }
 
-fn parse_produce_frame_ranges(
+struct ParsedSingleProduceFrame {
+    correlation_id: i32,
+    client_id: Option<Range<usize>>,
+    transactional_id: Option<Range<usize>>,
+    acks: i16,
+    timeout_ms: i32,
+    topic_name: Range<usize>,
+    topic_id: Uuid,
+    partition_index: i32,
+    records: Option<Range<usize>>,
+}
+
+enum ParsedProduce {
+    Single(ParsedSingleProduceFrame),
+    Multi(ParsedProduceFrame),
+}
+
+pub struct ProduceOutcome {
+    pub acks: i16,
+    pub correlation_id: i32,
+    pub records: u64,
+    pub bytes: u64,
+    /// `None` when the framed response has already been appended to `pending_out` (or `acks == 0`).
+    pub fallback_resp: Option<ProduceResponse>,
+}
+
+fn parse_produce_frame(
     buf: &[u8],
     api_version: i16,
     req_header_ver: i16,
-) -> anyhow::Result<ParsedProduceFrame> {
+) -> anyhow::Result<ParsedProduce> {
     if !(3..=13).contains(&api_version) {
         anyhow::bail!("unsupported Produce version {api_version}");
     }
@@ -658,6 +684,67 @@ fn parse_produce_frame_ranges(
     let timeout_ms = r.read_i32()?;
 
     let topic_count = r.read_array_len(flexible)?;
+    if topic_count == 1 {
+        let name = if api_version <= 12 {
+            r.read_string(flexible)?
+        } else {
+            0..0
+        };
+        let topic_id = if api_version >= 13 {
+            let range = r.take(16)?;
+            Uuid::from_slice(&buf[range])?
+        } else {
+            Uuid::nil()
+        };
+        let part_count = r.read_array_len(flexible)?;
+        if part_count == 1 {
+            let partition_index = r.read_i32()?;
+            let records = r.read_nullable_bytes(flexible)?;
+            if flexible {
+                r.skip_tagged_fields()?; // partition tagged fields
+                r.skip_tagged_fields()?; // topic tagged fields
+                r.skip_tagged_fields()?; // request tagged fields
+            }
+            return Ok(ParsedProduce::Single(ParsedSingleProduceFrame {
+                correlation_id,
+                client_id,
+                transactional_id,
+                acks,
+                timeout_ms,
+                topic_name: name,
+                topic_id,
+                partition_index,
+                records,
+            }));
+        }
+
+        let mut partitions = Vec::with_capacity(part_count);
+        for _ in 0..part_count {
+            let index = r.read_i32()?;
+            let records = r.read_nullable_bytes(flexible)?;
+            if flexible {
+                r.skip_tagged_fields()?;
+            }
+            partitions.push(ParsedProducePartition { index, records });
+        }
+        if flexible {
+            r.skip_tagged_fields()?;
+            r.skip_tagged_fields()?;
+        }
+        return Ok(ParsedProduce::Multi(ParsedProduceFrame {
+            correlation_id,
+            client_id,
+            transactional_id,
+            acks,
+            timeout_ms,
+            topics: vec![ParsedProduceTopic {
+                name,
+                topic_id,
+                partitions,
+            }],
+        }));
+    }
+
     let mut topics = Vec::with_capacity(topic_count);
     for _ in 0..topic_count {
         let name = if api_version <= 12 {
@@ -694,26 +781,136 @@ fn parse_produce_frame_ranges(
         r.skip_tagged_fields()?;
     }
 
-    Ok(ParsedProduceFrame {
+    Ok(ParsedProduce::Multi(ParsedProduceFrame {
         correlation_id,
         client_id,
         transactional_id,
         acks,
         timeout_ms,
         topics,
-    })
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_single_produce_response(
+    buf: &mut BytesMut,
+    api_version: i16,
+    correlation_id: i32,
+    topic_name: &str,
+    topic_id: Uuid,
+    partition_index: i32,
+    error_code: i16,
+    base_offset: i64,
+    log_append_time_ms: i64,
+    log_start_offset: i64,
+    throttle_time_ms: i32,
+) -> anyhow::Result<()> {
+    if !(3..=13).contains(&api_version) {
+        anyhow::bail!("unsupported ProduceResponse version {api_version}");
+    }
+    let flexible = api_version >= 9;
+    let start = buf.len();
+    buf.reserve(64 + topic_name.len());
+    // Reserve 4-byte length prefix, patched once body is encoded.
+    buf.put_u32(0);
+
+    // ResponseHeader (v1 for flexible versions >= 9, v0 otherwise).
+    buf.put_i32(correlation_id);
+    if flexible {
+        buf.put_u8(0);
+    }
+
+    // ProduceResponse.responses: 1 topic.
+    if flexible {
+        buf.put_u8(2);
+    } else {
+        buf.put_i32(1);
+    }
+
+    // TopicProduceResponse
+    if api_version <= 12 {
+        let name_bytes = topic_name.as_bytes();
+        if flexible {
+            put_uvarint(buf, (name_bytes.len() + 1) as u32);
+        } else {
+            let name_len = i16::try_from(name_bytes.len())
+                .map_err(|_| anyhow::anyhow!("ProduceResponse topic name too long"))?;
+            buf.put_i16(name_len);
+        }
+        buf.put_slice(name_bytes);
+    } else {
+        buf.put_slice(topic_id.as_bytes());
+    }
+
+    // TopicProduceResponse.partition_responses: 1 partition.
+    if flexible {
+        buf.put_u8(2);
+    } else {
+        buf.put_i32(1);
+    }
+
+    // PartitionProduceResponse
+    buf.put_i32(partition_index);
+    buf.put_i16(error_code);
+    buf.put_i64(base_offset);
+    buf.put_i64(log_append_time_ms);
+    if api_version >= 5 {
+        buf.put_i64(log_start_offset);
+    }
+    if api_version >= 8 {
+        if flexible {
+            buf.put_u8(1); // empty compact array (record_errors)
+            buf.put_u8(0); // null compact string (error_message)
+        } else {
+            buf.put_i32(0); // empty array (record_errors)
+            buf.put_i16(-1); // null string (error_message)
+        }
+    }
+    if flexible {
+        buf.put_u8(0); // partition tagged fields
+        buf.put_u8(0); // topic tagged fields
+    }
+
+    // ProduceResponse.throttle_time_ms
+    buf.put_i32(throttle_time_ms);
+    if flexible {
+        buf.put_u8(0); // top-level tagged fields
+    }
+
+    let payload_len = buf.len() - start - 4;
+    let len_i32 = i32::try_from(payload_len)
+        .map_err(|_| anyhow::anyhow!("ProduceResponse frame too large: {payload_len}"))?;
+    buf[start..start + 4].copy_from_slice(&len_i32.to_be_bytes());
+    Ok(())
 }
 
 /// Zero-copy mutable `Produce` handler: parses request slices in place without freezing `raw_frame`,
 /// validates CRC32C outside the partition write lock, and patches `baseOffset`/`leaderEpoch` in place.
+///
+/// For the common 1-topic / 1-partition Produce request, executes with zero heap allocations and
+/// zero global metadata/log lock acquisitions, appending the framed response directly to `pending_out`.
 pub async fn handle_produce_mut(
     broker: &Arc<BrokerState>,
-    conn: &ConnectionState,
+    conn: &mut ConnectionState,
     api_version: i16,
     req_header_ver: i16,
     raw_frame: &mut [u8],
-) -> anyhow::Result<(i16, i32, u64, u64, ProduceResponse)> {
-    let parsed = parse_produce_frame_ranges(raw_frame, api_version, req_header_ver)?;
+    pending_out: &mut BytesMut,
+) -> anyhow::Result<ProduceOutcome> {
+    let parsed = match parse_produce_frame(raw_frame, api_version, req_header_ver)? {
+        ParsedProduce::Single(single) => {
+            return handle_produce_single_mut(
+                broker,
+                conn,
+                api_version,
+                single,
+                raw_frame,
+                pending_out,
+            )
+            .await;
+        }
+        ParsedProduce::Multi(multi) => multi,
+    };
     let meta = broker.metadata_snapshot();
     let my_id = broker.config.broker_id;
     let acks = parsed.acks;
@@ -951,15 +1148,287 @@ pub async fn handle_produce_mut(
         )
     };
 
-    Ok((
+    Ok(ProduceOutcome {
         acks,
-        parsed.correlation_id,
-        total_records,
-        total_bytes as u64,
-        ProduceResponse::default()
-            .with_responses(topic_responses)
-            .with_throttle_time_ms(throttle_ms),
-    ))
+        correlation_id: parsed.correlation_id,
+        records: total_records,
+        bytes: total_bytes as u64,
+        fallback_resp: Some(
+            ProduceResponse::default()
+                .with_responses(topic_responses)
+                .with_throttle_time_ms(throttle_ms),
+        ),
+    })
+}
+
+async fn handle_produce_single_mut(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    api_version: i16,
+    parsed: ParsedSingleProduceFrame,
+    raw_frame: &mut [u8],
+    pending_out: &mut BytesMut,
+) -> anyhow::Result<ProduceOutcome> {
+    conn.ensure_metadata(broker);
+    let meta = &conn
+        .cached_meta
+        .as_ref()
+        .expect("cached_meta initialized by ensure_metadata")
+        .1;
+    let my_id = broker.config.broker_id;
+    let acks = parsed.acks;
+    let timeout_ms = parsed.timeout_ms.clamp(100, 60_000) as u64;
+
+    let txn_auth_ok = if let Some(ref txn_range) = parsed.transactional_id {
+        let txn_id = std::str::from_utf8(&raw_frame[txn_range.clone()])?;
+        broker.authorize(
+            &conn.principal,
+            &conn.client_host,
+            ResourceType::TransactionalId,
+            txn_id,
+            AclOperation::Write,
+        )
+    } else {
+        true
+    };
+
+    let raw_name = if parsed.topic_name.is_empty() {
+        ""
+    } else {
+        std::str::from_utf8(&raw_frame[parsed.topic_name.clone()])?
+    };
+    let topic_meta = if !raw_name.is_empty() {
+        meta.topics.get(raw_name)
+    } else if !parsed.topic_id.is_nil() {
+        meta.topic_by_id(&parsed.topic_id)
+    } else {
+        None
+    };
+
+    let mut total_bytes = 0usize;
+    let mut total_records = 0u64;
+
+    let (
+        resp_topic_name,
+        resp_topic_id,
+        error_code,
+        base_offset,
+        log_append_time_ms,
+        log_start_offset,
+    ) = if let Some(tmeta) = topic_meta {
+        let topic_name = tmeta.name.as_str();
+        let tid = tmeta.topic_id;
+        let topic_authorized = broker.authorize(
+            &conn.principal,
+            &conn.client_host,
+            ResourceType::Topic,
+            topic_name,
+            AclOperation::Write,
+        );
+        let min_insync_replicas = if tmeta.configs.is_empty() {
+            broker.config.default_log_config.min_insync_replicas
+        } else {
+            tmeta
+                .configs
+                .get("min.insync.replicas")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(broker.config.default_log_config.min_insync_replicas)
+        };
+
+        if !txn_auth_ok {
+            (
+                topic_name,
+                tid,
+                ResponseError::TransactionalIdAuthorizationFailed.code(),
+                -1,
+                -1,
+                -1,
+            )
+        } else if !topic_authorized {
+            (
+                topic_name,
+                tid,
+                ResponseError::TopicAuthorizationFailed.code(),
+                -1,
+                -1,
+                -1,
+            )
+        } else if let Some(pmeta) = tmeta.partitions.get(&parsed.partition_index) {
+            if pmeta.leader != my_id {
+                (
+                    topic_name,
+                    tid,
+                    ResponseError::NotLeaderOrFollower.code(),
+                    -1,
+                    -1,
+                    -1,
+                )
+            } else if acks == -1 && (pmeta.isr.len() as i32) < min_insync_replicas {
+                (
+                    topic_name,
+                    tid,
+                    ResponseError::NotEnoughReplicas.code(),
+                    -1,
+                    -1,
+                    -1,
+                )
+            } else {
+                let rec_range = parsed.records.unwrap_or(0..0);
+                let rec_len = rec_range.len();
+                total_bytes = rec_len;
+                match conn
+                    .cached_logs
+                    .get_or_open(broker, topic_name, parsed.partition_index)
+                {
+                    Ok(log) => {
+                        let single_isr = pmeta.isr.len() <= 1;
+                        let append_res = if rec_len == 0 {
+                            log.append_client_batches_mut(&mut [], pmeta.leader_epoch, single_isr)
+                        } else {
+                            log.append_client_batches_mut(
+                                &mut raw_frame[rec_range],
+                                pmeta.leader_epoch,
+                                single_isr,
+                            )
+                        };
+                        match append_res {
+                            Ok(res) => {
+                                total_records = res.record_count.max(0) as u64;
+                                let mut err_code = 0i16;
+                                let target_leo = res.last_offset + 1;
+                                if acks == -1 && !single_isr && !res.duplicate {
+                                    let deadline =
+                                        Instant::now() + Duration::from_millis(timeout_ms);
+                                    let notify = log.notifier();
+                                    let pid = parsed.partition_index;
+                                    loop {
+                                        if log.high_watermark() >= target_leo {
+                                            break;
+                                        }
+                                        let isr_len = broker.raft.with_metadata(|m| {
+                                            m.topics
+                                                .get(topic_name)
+                                                .and_then(|t| t.partitions.get(&pid))
+                                                .map(|p| p.isr.len() as i32)
+                                                .unwrap_or(0)
+                                        });
+                                        if isr_len < min_insync_replicas {
+                                            err_code =
+                                                ResponseError::NotEnoughReplicasAfterAppend.code();
+                                            break;
+                                        }
+                                        if isr_len <= 1 {
+                                            log.set_high_watermark(target_leo);
+                                            break;
+                                        }
+                                        let now = Instant::now();
+                                        if now >= deadline {
+                                            err_code = ResponseError::RequestTimedOut.code();
+                                            break;
+                                        }
+                                        let _ =
+                                            tokio::time::timeout(deadline - now, notify.notified())
+                                                .await;
+                                    }
+                                }
+                                (
+                                    topic_name,
+                                    tid,
+                                    err_code,
+                                    res.base_offset,
+                                    res.log_append_time,
+                                    res.log_start_offset,
+                                )
+                            }
+                            Err(e) => (topic_name, tid, e.to_kafka_error().code(), -1, -1, -1),
+                        }
+                    }
+                    Err(_) => (
+                        topic_name,
+                        tid,
+                        ResponseError::KafkaStorageError.code(),
+                        -1,
+                        -1,
+                        -1,
+                    ),
+                }
+            }
+        } else {
+            (
+                topic_name,
+                tid,
+                ResponseError::UnknownTopicOrPartition.code(),
+                -1,
+                -1,
+                -1,
+            )
+        }
+    } else if !raw_name.is_empty() {
+        let topic_authorized = broker.authorize(
+            &conn.principal,
+            &conn.client_host,
+            ResourceType::Topic,
+            raw_name,
+            AclOperation::Write,
+        );
+        let err_code = if !txn_auth_ok {
+            ResponseError::TransactionalIdAuthorizationFailed.code()
+        } else if !topic_authorized {
+            ResponseError::TopicAuthorizationFailed.code()
+        } else {
+            ResponseError::UnknownTopicOrPartition.code()
+        };
+        (raw_name, parsed.topic_id, err_code, -1, -1, -1)
+    } else {
+        (
+            "",
+            parsed.topic_id,
+            ResponseError::UnknownTopicId.code(),
+            -1,
+            -1,
+            -1,
+        )
+    };
+
+    let throttle_ms = if meta.client_quotas.is_empty() {
+        0
+    } else {
+        let client_id = match parsed.client_id {
+            Some(r) => std::str::from_utf8(&raw_frame[r]).unwrap_or(""),
+            None => "",
+        };
+        broker.quotas.record_and_throttle(
+            &meta.client_quotas,
+            &conn.principal.name,
+            client_id,
+            "producer_byte_rate",
+            total_bytes,
+        )
+    };
+
+    if acks != 0 {
+        append_single_produce_response(
+            pending_out,
+            api_version,
+            parsed.correlation_id,
+            resp_topic_name,
+            resp_topic_id,
+            parsed.partition_index,
+            error_code,
+            base_offset,
+            log_append_time_ms,
+            log_start_offset,
+            throttle_ms,
+        )?;
+    }
+
+    Ok(ProduceOutcome {
+        acks,
+        correlation_id: parsed.correlation_id,
+        records: total_records,
+        bytes: total_bytes as u64,
+        fallback_resp: None,
+    })
 }
 
 pub async fn handle_produce(
@@ -1199,6 +1668,7 @@ fn produce_err(index: i32, err: ResponseError) -> PartitionProduceResponse {
 
 pub async fn handle_fetch_plan(
     broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
     ctx: &RequestContext,
     req: FetchRequest,
 ) -> anyhow::Result<FetchWirePlan> {
@@ -1217,7 +1687,12 @@ pub async fn handle_fetch_plan(
     let min_bytes = req.min_bytes.max(1) as usize;
     let max_wait_ms = req.max_wait_ms.clamp(0, 30_000) as u64;
 
-    let meta = broker.metadata_snapshot();
+    conn.ensure_metadata(broker);
+    let meta_ref = &conn
+        .cached_meta
+        .as_ref()
+        .expect("cached_meta initialized by ensure_metadata")
+        .1;
 
     // Flatten requested partitions and resolve KIP-227 fetch session (for client fetches).
     let mut requested_list = Vec::with_capacity(req.topics.len());
@@ -1225,7 +1700,8 @@ pub async fn handle_fetch_plan(
         let resolved_name = if !topic.topic.is_empty() {
             topic.topic.0.clone()
         } else if !topic.topic_id.is_nil() {
-            meta.topic_ids
+            meta_ref
+                .topic_ids
                 .get(&topic.topic_id)
                 .map(|s| StrBytes::from_string(s.clone()))
                 .unwrap_or_default()
@@ -1258,7 +1734,8 @@ pub async fn handle_fetch_plan(
                 let name = if !ft.topic.is_empty() {
                     ft.topic.0.clone()
                 } else if !ft.topic_id.is_nil() {
-                    meta.topic_ids
+                    meta_ref
+                        .topic_ids
                         .get(&ft.topic_id)
                         .map(|s| StrBytes::from_string(s.clone()))
                         .unwrap_or_default()
@@ -1305,7 +1782,8 @@ pub async fn handle_fetch_plan(
     // Perform first read attempt.
     let (mut responses, mut total_record_bytes, mut has_error) = execute_fetch_pass(
         broker,
-        &meta,
+        meta_ref,
+        &mut conn.cached_logs,
         ctx,
         &effective_partitions,
         isolation,
@@ -1322,12 +1800,12 @@ pub async fn handle_fetch_plan(
             let topic_name = if !key.topic.is_empty() {
                 Some(key.topic.as_str())
             } else if !key.topic_id.is_nil() {
-                meta.topic_ids.get(&key.topic_id).map(String::as_str)
+                meta_ref.topic_ids.get(&key.topic_id).map(String::as_str)
             } else {
                 None
             };
             if let Some(name) = topic_name
-                && let Ok(log) = broker.open_or_get_log(name, key.partition)
+                && let Ok(log) = conn.cached_logs.get_or_open(broker, name, key.partition)
             {
                 waiters.push(log.notifier());
             }
@@ -1356,10 +1834,16 @@ pub async fn handle_fetch_plan(
                 if !woke {
                     break;
                 }
-                let fresh_meta = broker.metadata_snapshot();
+                conn.ensure_metadata(broker);
+                let fresh_meta = &conn
+                    .cached_meta
+                    .as_ref()
+                    .expect("cached_meta initialized by ensure_metadata")
+                    .1;
                 let pass = execute_fetch_pass(
                     broker,
-                    &fresh_meta,
+                    fresh_meta,
+                    &mut conn.cached_logs,
                     ctx,
                     &effective_partitions,
                     isolation,
@@ -1386,16 +1870,23 @@ pub async fn handle_fetch_plan(
         });
     }
 
-    let throttle_ms = if is_follower || meta.client_quotas.is_empty() {
-        0
-    } else {
-        broker.quotas.record_and_throttle(
-            &meta.client_quotas,
-            &ctx.principal.name,
-            &ctx.client_id,
-            "consumer_byte_rate",
-            total_record_bytes,
-        )
+    let throttle_ms = {
+        let meta = &conn
+            .cached_meta
+            .as_ref()
+            .expect("cached_meta initialized by ensure_metadata")
+            .1;
+        if is_follower || meta.client_quotas.is_empty() {
+            0
+        } else {
+            broker.quotas.record_and_throttle(
+                &meta.client_quotas,
+                &ctx.principal.name,
+                &ctx.client_id,
+                "consumer_byte_rate",
+                total_record_bytes,
+            )
+        }
     };
 
     encode_fetch_wire_plan(
@@ -1412,6 +1903,7 @@ pub async fn handle_fetch_plan(
 fn execute_fetch_pass(
     broker: &Arc<BrokerState>,
     meta: &jocko_raft::ClusterMetadata,
+    cached_logs: &mut ConnectionLogCache,
     ctx: &RequestContext,
     partitions: &[(FetchPartitionKey, CachedFetchPartition)],
     isolation: IsolationLevel,
@@ -1468,7 +1960,9 @@ fn execute_fetch_pass(
                 } else if fpart.current_leader_epoch > pmeta.leader_epoch {
                     has_error = true;
                     fetch_part_err(key.partition, ResponseError::UnknownLeaderEpoch)
-                } else if let Ok(log) = broker.open_or_get_log(topic_name.as_str(), key.partition) {
+                } else if let Ok(log) =
+                    cached_logs.get_or_open(broker, topic_name.as_str(), key.partition)
+                {
                     if is_follower {
                         broker.record_follower_fetch(
                             topic_name.as_str(),
@@ -1957,7 +2451,11 @@ mod tests {
             hdr.encode(&mut frame, hdr_ver).unwrap();
             req.encode(&mut frame, version).unwrap();
 
-            let parsed = parse_produce_frame_ranges(&frame, version, hdr_ver).unwrap();
+            let ParsedProduce::Multi(parsed) =
+                parse_produce_frame(&frame, version, hdr_ver).unwrap()
+            else {
+                panic!("expected Multi produce frame for v{version}");
+            };
             assert_eq!(parsed.correlation_id, 999);
             assert_eq!(
                 parsed.client_id.as_ref().map(|r| &frame[r.clone()]),
@@ -1995,6 +2493,130 @@ mod tests {
                     .map(|r| &frame[r.clone()]),
                 Some(b"batch-bytes-1".as_slice())
             );
+        }
+    }
+
+    #[test]
+    fn single_produce_parse_and_response_match_kafka_protocol_all_versions() {
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::{ApiKey, RequestHeader, TransactionalId};
+
+        let tid = Uuid::new_v4();
+        let mut fast_buf = BytesMut::with_capacity(256);
+        for version in 3..=13 {
+            let hdr_ver = ApiKey::Produce.request_header_version(version);
+            let req = ProduceRequest::default()
+                .with_transactional_id(Some(TransactionalId::from(StrBytes::from_static_str(
+                    "txn-single",
+                ))))
+                .with_acks(-1)
+                .with_timeout_ms(3000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(if version <= 12 {
+                            TopicName::from(StrBytes::from_static_str("payments"))
+                        } else {
+                            TopicName::default()
+                        })
+                        .with_topic_id(if version >= 13 { tid } else { Uuid::nil() })
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(2)
+                                .with_records(Some(Bytes::from_static(b"single-batch"))),
+                        ]),
+                ]);
+            let hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Produce as i16)
+                .with_request_api_version(version)
+                .with_correlation_id(4242)
+                .with_client_id(Some(StrBytes::from_static_str("producer-1")));
+
+            let mut frame = BytesMut::new();
+            hdr.encode(&mut frame, hdr_ver).unwrap();
+            req.encode(&mut frame, version).unwrap();
+
+            let ParsedProduce::Single(parsed) =
+                parse_produce_frame(&frame, version, hdr_ver).unwrap()
+            else {
+                panic!("expected Single produce frame for v{version}");
+            };
+            assert_eq!(parsed.correlation_id, 4242);
+            assert_eq!(
+                parsed.client_id.as_ref().map(|r| &frame[r.clone()]),
+                Some(b"producer-1".as_slice())
+            );
+            assert_eq!(
+                parsed.transactional_id.as_ref().map(|r| &frame[r.clone()]),
+                Some(b"txn-single".as_slice())
+            );
+            assert_eq!(parsed.acks, -1);
+            assert_eq!(parsed.timeout_ms, 3000);
+            if version <= 12 {
+                assert_eq!(&frame[parsed.topic_name.clone()], b"payments");
+            } else {
+                assert_eq!(parsed.topic_id, tid);
+            }
+            assert_eq!(parsed.partition_index, 2);
+            assert_eq!(
+                parsed.records.as_ref().map(|r| &frame[r.clone()]),
+                Some(b"single-batch".as_slice())
+            );
+
+            for &(err_code, base_off, append_ts, start_off, throttle) in &[
+                (0i16, 12345i64, -1i64, 100i64, 0i32),
+                (3, -1, 1700000000000, -1, 25),
+            ] {
+                fast_buf.clear();
+                append_single_produce_response(
+                    &mut fast_buf,
+                    version,
+                    4242,
+                    "payments",
+                    tid,
+                    2,
+                    err_code,
+                    base_off,
+                    append_ts,
+                    start_off,
+                    throttle,
+                )
+                .unwrap();
+
+                let expected_resp = ProduceResponse::default()
+                    .with_responses(vec![
+                        TopicProduceResponse::default()
+                            .with_name(TopicName::from(StrBytes::from_static_str("payments")))
+                            .with_topic_id(tid)
+                            .with_partition_responses(vec![
+                                PartitionProduceResponse::default()
+                                    .with_index(2)
+                                    .with_error_code(err_code)
+                                    .with_base_offset(base_off)
+                                    .with_log_append_time_ms(append_ts)
+                                    .with_log_start_offset(start_off),
+                            ]),
+                    ])
+                    .with_throttle_time_ms(throttle);
+
+                let resp_hdr = ResponseHeader::default().with_correlation_id(4242);
+                let resp_hdr_ver = ApiKey::Produce.response_header_version(version);
+                let mut expected_payload = BytesMut::new();
+                resp_hdr
+                    .encode(&mut expected_payload, resp_hdr_ver)
+                    .unwrap();
+                expected_resp
+                    .encode(&mut expected_payload, version)
+                    .unwrap();
+                let mut expected_framed = BytesMut::with_capacity(4 + expected_payload.len());
+                expected_framed.put_i32(expected_payload.len() as i32);
+                expected_framed.put_slice(&expected_payload);
+
+                assert_eq!(
+                    fast_buf.as_ref(),
+                    expected_framed.as_ref(),
+                    "ProduceResponse wire mismatch on v{version} (err_code={err_code})"
+                );
+            }
         }
     }
 }
