@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "jocko.clientServiceName" . }}
+  labels:
+    {{- include "jocko.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "jocko.selectorLabels" . | nindent 4 }}
+  ports:
+    # Kafka bootstrap port. After bootstrap, clients follow metadata to
+    # the per-pod advertised addresses under the headless service.
+    - name: kafka
+      port: {{ .Values.broker.kafkaPort }}
+      targetPort: kafka
+      protocol: TCP
+    # Metrics are per-broker and intentionally not exposed here: scraping
+    # a load-balanced service would sample a random broker each time.
+    # Scrape the metrics port on the headless service's pod endpoints.

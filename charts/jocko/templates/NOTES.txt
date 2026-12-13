@@ -1,0 +1,34 @@
+Jocko is installed as a {{ .Values.replicaCount }}-broker StatefulSet.
+
+Kafka bootstrap address (for clients running inside the cluster):
+
+  {{ include "jocko.clientServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.broker.kafkaPort }}
+
+After bootstrap, Kafka clients follow broker metadata to per-pod DNS names
+such as:
+
+  {{ include "jocko.fullname" . }}-0.{{ include "jocko.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.broker.kafkaPort }}
+
+Clients must be able to resolve and reach those names, so run clients
+inside the cluster. A plain `kubectl port-forward` of the client service
+is not enough for a laptop client, because metadata redirects it to the
+pod DNS names above.
+
+Check the pods:
+
+  kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }} -w
+
+Run the chart tests (Kafka cluster describe from inside the cluster):
+
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+Try the bundled CLI from a throwaway in-cluster pod:
+
+  kubectl run jocko-client --rm -it -n {{ .Release.Namespace }} \
+    --image={{ include "jocko.image" . }} --restart=Never -- \
+    cluster describe --broker-addr {{ include "jocko.clientServiceName" . }}:{{ .Values.broker.kafkaPort }}
+
+Metrics and health endpoints are on each pod at:
+
+  http://{{ include "jocko.fullname" . }}-0.{{ include "jocko.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.broker.metricsPort }}/metrics
+  http://{{ include "jocko.fullname" . }}-0.{{ include "jocko.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.broker.metricsPort }}/healthz
