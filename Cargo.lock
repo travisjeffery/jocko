@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "jocko"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "jocko-broker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "jocko-coordinator"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "kafka-protocol",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "jocko-raft"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "jocko-security"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "jocko-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",

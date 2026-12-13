@@ -55,7 +55,7 @@ See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[
 Prebuilt standalone binaries are published on [GitHub Releases](https://github.com/travisjeffery/jocko/releases) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, along with `SHA256SUMS` (see [CHANGELOG.md](CHANGELOG.md) for release notes):
 
 ```bash
-VERSION=v0.2.0
+VERSION=v0.3.0
 TARGET=x86_64-unknown-linux-gnu # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 BASE_URL="https://github.com/travisjeffery/jocko/releases/download/${VERSION}"
 
@@ -74,10 +74,10 @@ jocko --version
 
 ### Container Image (GHCR)
 
-Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published to the GitHub Container Registry. Stable releases publish versioned tags (`v0.2.0`, `0.2.0`, `0.2`) and `latest`:
+Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published to the GitHub Container Registry. Stable releases publish versioned tags (`v0.3.0`, `0.3.0`, `0.3`) and `latest`:
 
 ```bash
-docker pull ghcr.io/travisjeffery/jocko:v0.2.0
+docker pull ghcr.io/travisjeffery/jocko:v0.3.0
 # or
 docker pull ghcr.io/travisjeffery/jocko:latest
 ```
@@ -88,7 +88,7 @@ The image entrypoint is `jocko` with default command `broker --data-dir /var/lib
 docker run -d --name jocko \
   -p 9092:9092 -p 9095:9095 \
   -v jocko-data:/var/lib/jocko \
-  ghcr.io/travisjeffery/jocko:v0.2.0 \
+  ghcr.io/travisjeffery/jocko:v0.3.0 \
   broker --id 1 --data-dir /var/lib/jocko \
   --broker-addr 0.0.0.0:9092 \
   --advertised-addr 127.0.0.1:9092 \
@@ -138,11 +138,11 @@ To run the same 3-node cluster from the published image instead, save this as `d
 ```yaml
 services:
   jocko-1:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
   jocko-2:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
   jocko-3:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
 ```
 
 ```bash

@@ -10,7 +10,7 @@ replicaCount: 3
 image:
   # Published multi-architecture image from the release workflow.
   repository: ghcr.io/travisjeffery/jocko
-  # Defaults to the chart appVersion with a "v" prefix (v0.2.0) when empty.
+  # Defaults to the chart appVersion with a "v" prefix (v0.3.0) when empty.
   tag: ""
   # Optional immutable pin, e.g. "sha256:...". When set it takes precedence
   # over the tag, so update or clear it together with the tag.

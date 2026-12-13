@@ -35,8 +35,8 @@ See [docs/configuration.md](configuration.md) and [`config.example.toml`](../con
 To run Jocko in a container, pull the published multi-arch image from the GitHub Container Registry (`ENTRYPOINT ["jocko"]`, default `CMD ["broker", "--data-dir", "/var/lib/jocko", "--bootstrap"]`, exposing ports `9092`, `9093`, `9095` and volume `/var/lib/jocko`):
 
 ```bash
-docker pull ghcr.io/travisjeffery/jocko:v0.2.0
-docker run --rm -p 9092:9092 -p 9095:9095 ghcr.io/travisjeffery/jocko:v0.2.0 \
+docker pull ghcr.io/travisjeffery/jocko:v0.3.0
+docker run --rm -p 9092:9092 -p 9095:9095 ghcr.io/travisjeffery/jocko:v0.3.0 \
   broker --id 1 --data-dir /var/lib/jocko \
   --broker-addr 0.0.0.0:9092 \
   --advertised-addr 127.0.0.1:9092 \
@@ -52,14 +52,14 @@ To run a 3-node replicated cluster with the repository [`docker-compose.yml`](..
 docker compose up --build
 ```
 
-or use the published image via a `docker-compose.override.yml` that sets `image: ghcr.io/travisjeffery/jocko:v0.2.0` on each service, then run `docker compose pull && docker compose up -d --no-build` (see [docs/configuration.md](configuration.md#run-with-docker-published-image)).
+or use the published image via a `docker-compose.override.yml` that sets `image: ghcr.io/travisjeffery/jocko:v0.3.0` on each service, then run `docker compose pull && docker compose up -d --no-build` (see [docs/configuration.md](configuration.md#run-with-docker-published-image)).
 
 In [`docker-compose.yml`](../docker-compose.yml), brokers advertise `jocko-1:9092`, `jocko-2:9092`, and `jocko-3:9092` on the Compose network (with host ports `9092`/`9192`/`9292` and metrics ports `9095`/`9096`/`9097`). To run Jocko as a sidecar alongside a Go service in Compose:
 
 ```yaml
 services:
   jocko:
-    image: ghcr.io/travisjeffery/jocko:v0.2.0
+    image: ghcr.io/travisjeffery/jocko:v0.3.0
     command:
       - broker
       - --id=1
