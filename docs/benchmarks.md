@@ -78,28 +78,28 @@ overhead); raise `BENCH_MEM` when running larger cells.
 
 ## Results, 2026-12-13
 
-Host: Linux x86_64, 32 CPUs (load average about 3.0–3.7). Jocko source:
-`75ed790284efe0967c4fbb53460c1b2286f22ba0`. Broker limits: 4 CPUs and
+Host: Linux x86_64, 32 CPUs (load average about 2.4–3.5). Jocko source:
+`8b15e99bd9c038a337a79f4e4f011d0b8e4d9cb6`. Broker limits: 4 CPUs and
 4 GiB each (swap disabled), tmpfs data.
 
 | System | Phase | Record size | acks | Records/s | MB/s | Fetch Rec/s | Fetch MB/s | Rebal ms | Avg ms | p50 ms | p99 ms |
 |---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Jocko | produce | 100 B | 1 | 584,795 | 55.77 | - | - | - | 0.25 | 0 | 2 |
-| Jocko | consume | 100 B | 1 | 636,321 | 60.68 | 1,363,544 | 130.04 | 168 | - | - | - |
-| Jocko | produce | 100 B | all | 478,469 | 45.63 | - | - | - | 0.78 | 0 | 8 |
-| Jocko | consume | 100 B | all | 664,930 | 63.41 | 1,439,885 | 137.32 | 162 | - | - | - |
-| Jocko | produce | 1024 B | 1 | 293,686 | 286.80 | - | - | - | 2.01 | 0 | 21 |
-| Jocko | consume | 1024 B | 1 | 526,868 | 514.52 | 926,898 | 905.17 | 164 | - | - | - |
-| Jocko | produce | 1024 B | all | 273,224 | 266.82 | - | - | - | 6.91 | 0 | 35 |
-| Jocko | consume | 1024 B | all | 511,754 | 499.76 | 909,527 | 888.21 | 171 | - | - | - |
-| Apache Kafka 4.0.2 | produce | 100 B | 1 | 523,560 | 49.93 | - | - | - | 13.13 | 10 | 30 |
-| Apache Kafka 4.0.2 | consume | 100 B | 1 | 606,973 | 57.89 | 1,317,770 | 125.67 | 178 | - | - | - |
-| Apache Kafka 4.0.2 | produce | 100 B | all | 457,666 | 43.65 | - | - | - | 1.06 | 1 | 4 |
-| Apache Kafka 4.0.2 | consume | 100 B | all | 632,155 | 60.29 | 1,363,218 | 130.01 | 170 | - | - | - |
-| Apache Kafka 4.0.2 | produce | 1024 B | 1 | 145,985 | 142.56 | - | - | - | 107.23 | 100 | 373 |
-| Apache Kafka 4.0.2 | consume | 1024 B | 1 | 465,186 | 454.28 | 780,136 | 761.85 | 174 | - | - | - |
-| Apache Kafka 4.0.2 | produce | 1024 B | all | 165,563 | 161.68 | - | - | - | 133.10 | 140 | 179 |
-| Apache Kafka 4.0.2 | consume | 1024 B | all | 473,877 | 462.77 | 779,961 | 761.68 | 166 | - | - | - |
+| Jocko | produce | 100 B | 1 | 576,369 | 54.97 | - | - | - | 0.86 | 0 | 9 |
+| Jocko | consume | 100 B | 1 | 636,054 | 60.66 | 1,372,308 | 130.87 | 169 | - | - | - |
+| Jocko | produce | 100 B | all | 471,698 | 44.98 | - | - | - | 0.28 | 0 | 2 |
+| Jocko | consume | 100 B | all | 669,294 | 63.83 | 1,419,284 | 135.35 | 158 | - | - | - |
+| Jocko | produce | 1024 B | 1 | 285,714 | 279.02 | - | - | - | 3.13 | 0 | 25 |
+| Jocko | consume | 1024 B | 1 | 524,414 | 512.12 | 906,452 | 885.21 | 161 | - | - | - |
+| Jocko | produce | 1024 B | all | 262,467 | 256.32 | - | - | - | 0.20 | 0 | 2 |
+| Jocko | consume | 1024 B | all | 529,241 | 516.84 | 909,332 | 888.02 | 158 | - | - | - |
+| Apache Kafka 4.0.2 | produce | 100 B | 1 | 554,017 | 52.84 | - | - | - | 5.28 | 3 | 23 |
+| Apache Kafka 4.0.2 | consume | 100 B | 1 | 616,695 | 58.81 | 1,293,071 | 123.32 | 170 | - | - | - |
+| Apache Kafka 4.0.2 | produce | 100 B | all | 441,501 | 42.10 | - | - | - | 1.02 | 1 | 4 |
+| Apache Kafka 4.0.2 | consume | 100 B | all | 615,849 | 58.73 | 1,325,503 | 126.41 | 174 | - | - | - |
+| Apache Kafka 4.0.2 | produce | 1024 B | 1 | 188,324 | 183.91 | - | - | - | 80.22 | 76 | 161 |
+| Apache Kafka 4.0.2 | consume | 1024 B | 1 | 475,069 | 463.93 | 792,407 | 773.84 | 169 | - | - | - |
+| Apache Kafka 4.0.2 | produce | 1024 B | all | 179,051 | 174.85 | - | - | - | 71.78 | 59 | 206 |
+| Apache Kafka 4.0.2 | consume | 1024 B | all | 493,830 | 482.26 | 860,494 | 840.33 | 173 | - | - | - |
 
 ## Caveats
 
@@ -109,9 +109,9 @@ Host: Linux x86_64, 32 CPUs (load average about 3.0–3.7). Jocko source:
 - tmpfs storage removes disk and fsync cost. Real disks will change
   both throughput and latency, especially for `acks=all`.
 - On short 200,000-record 100 B consume runs, one-time group rebalance
-  (about 162–178 ms on both brokers with initial rebalance delay set to
-  0 ms, and ~932 ms on Kafka's first cold group join) is comparable to
-  the fetch duration (~114–160 ms). Use `Fetch Rec/s` and `Fetch MB/s`
+  (about 158–174 ms on both brokers with initial rebalance delay set to
+  0 ms, and ~918 ms on Kafka's first cold group join) is comparable to
+  the fetch duration (~113–158 ms). Use `Fetch Rec/s` and `Fetch MB/s`
   for steady-state fetch throughput and `Records/s` / `MB/s` for
   end-to-end throughput including group setup.
 - Producer settings are the perf tool defaults. Tuning batch size,
@@ -120,9 +120,9 @@ Host: Linux x86_64, 32 CPUs (load average about 3.0–3.7). Jocko source:
 - The load generator runs on the same host and bridge network as the
   broker. Loopback-style networking is not a datacenter network.
 - Numbers move between runs. Across the three repeats in this run,
-  Kafka 1024 B produce ranged from 126k to 164k records/sec at
-  `acks=1` and 137k to 195k records/sec at `acks=all`, while Jocko
-  ranged from 268k to 295k records/sec at `acks=1` and 264k to 275k
+  Kafka 1024 B produce ranged from 182k to 200k records/sec at
+  `acks=1` and 144k to 208k records/sec at `acks=all`, while Jocko
+  ranged from 282k to 295k records/sec at `acks=1` and 259k to 289k
   records/sec at `acks=all`. Medians of three reduce, but do not
   remove, that noise. Run on a quiet, dedicated host for tighter
   numbers.
