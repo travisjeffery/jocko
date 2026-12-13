@@ -634,12 +634,7 @@ impl PartitionLog {
                             let prev = &pending[slot].as_ref().expect("pending slot").meta;
                             if prev.producer_id == span.meta.producer_id {
                                 matched_pending = true;
-                                if prev.base_sequence != NO_SEQUENCE
-                                    && span.meta.base_sequence >= 0
-                                    && span.meta.producer_epoch == prev.producer_epoch
-                                    && span.meta.base_sequence
-                                        == ProducerStateStore::next_sequence(prev.last_sequence())
-                                {
+                                if is_pipelined_sequence_continuation(prev, &span.meta) {
                                     // Valid in-order pipelined continuation for this PID.
                                 } else {
                                     need_flush_before_validate = true;
@@ -1804,7 +1799,87 @@ impl PartitionLog {
     }
 }
 
+/// Returns whether `next` is an in-order pipelined idempotent continuation of `prev`
+/// for the same producer within an uncommitted group-commit chunk.
+#[inline]
+fn is_pipelined_sequence_continuation(prev: &BatchMeta, next: &BatchMeta) -> bool {
+    prev.base_sequence >= 0
+        && next.base_sequence >= 0
+        && next.producer_epoch == prev.producer_epoch
+        && next.base_sequence == ProducerStateStore::next_sequence(prev.last_sequence())
+}
+
 /// Format a partition directory path `<data_dir>/<topic>-<partition>`.
 pub fn partition_dir(data_dir: &Path, topic: &str, partition: i32) -> PathBuf {
     data_dir.join(format!("{topic}-{partition}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta_with_seq(producer_epoch: i16, base_sequence: i32, records_count: i32) -> BatchMeta {
+        BatchMeta {
+            base_offset: 0,
+            batch_length: 49,
+            partition_leader_epoch: 1,
+            magic: 2,
+            crc: 0,
+            attributes: 0,
+            last_offset_delta: (records_count - 1).max(0),
+            base_timestamp: 1000,
+            max_timestamp: 1000,
+            producer_id: 77,
+            producer_epoch,
+            base_sequence,
+            records_count,
+        }
+    }
+
+    #[test]
+    fn pipelined_sequence_continuation_requires_non_negative_sequences() {
+        // Normal single-record, multi-record, and i32::MAX wraparound continuations.
+        assert!(is_pipelined_sequence_continuation(
+            &meta_with_seq(0, 0, 1),
+            &meta_with_seq(0, 1, 1),
+        ));
+        assert!(is_pipelined_sequence_continuation(
+            &meta_with_seq(0, 0, 3),
+            &meta_with_seq(0, 3, 1),
+        ));
+        assert!(is_pipelined_sequence_continuation(
+            &meta_with_seq(0, i32::MAX, 1),
+            &meta_with_seq(0, 0, 1),
+        ));
+
+        // Negative prev.base_sequence (both NO_SEQUENCE and non-NO_SEQUENCE < 0) must never
+        // match seq=0 as a fast continuation even though last_sequence() == NO_SEQUENCE (-1)
+        // and next_sequence(-1) == 0.
+        for neg_seq in [NO_SEQUENCE, -2, i32::MIN] {
+            let prev = meta_with_seq(0, neg_seq, 1);
+            assert_eq!(prev.last_sequence(), NO_SEQUENCE);
+            assert!(!is_pipelined_sequence_continuation(
+                &prev,
+                &meta_with_seq(0, 0, 1),
+            ));
+        }
+
+        // Negative next.base_sequence must also be rejected.
+        for neg_seq in [NO_SEQUENCE, -2, i32::MIN] {
+            assert!(!is_pipelined_sequence_continuation(
+                &meta_with_seq(0, 0, 1),
+                &meta_with_seq(0, neg_seq, 1),
+            ));
+        }
+
+        // Epoch or sequence mismatches must fall back to flush + validate_append.
+        assert!(!is_pipelined_sequence_continuation(
+            &meta_with_seq(0, 0, 1),
+            &meta_with_seq(1, 1, 1),
+        ));
+        assert!(!is_pipelined_sequence_continuation(
+            &meta_with_seq(0, 0, 1),
+            &meta_with_seq(0, 2, 1),
+        ));
+    }
 }

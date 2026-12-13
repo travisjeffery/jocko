@@ -947,6 +947,88 @@ mod tests {
     }
 
     #[test]
+    fn group_commit_negative_base_sequence_does_not_bypass_validation() {
+        use kafka_protocol::records::NO_SEQUENCE;
+
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Case 1: fresh producer receiving pipelined [base_sequence=-2, seq=0] rejects -2
+        // without corrupting subsequent seq=0 validation.
+        let mut neg_fresh =
+            make_idempotent_batch(88, 0, -2, false, &[(b"kn0", Some(b"vn0"))], 1000).to_vec();
+        assert_eq!(
+            parse_batch_v2_header(&neg_fresh, true)
+                .unwrap()
+                .base_sequence,
+            -2
+        );
+        let mut seq0 =
+            make_idempotent_batch(88, 0, 0, false, &[(b"k0", Some(b"v0"))], 1001).to_vec();
+        let mut items: Vec<&mut [u8]> = vec![&mut neg_fresh, &mut seq0];
+        let mut results = Vec::new();
+        log.append_client_batches_group_mut(&mut items, 1, true, &mut results);
+        assert_eq!(results.len(), 2);
+        assert!(matches!(
+            results[0],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 0,
+                actual: -2
+            })
+        ));
+        let r0 = results[1].as_ref().unwrap();
+        assert_eq!((r0.base_offset, r0.duplicate), (0, false));
+        assert_eq!(log.log_end_offset(), 1);
+
+        // Case 2: pipelined [seq=1, base_sequence=-2, seq=2] flushes pending seq=1, rejects -2,
+        // and accepts seq=2.
+        let mut seq1 =
+            make_idempotent_batch(88, 0, 1, false, &[(b"k1", Some(b"v1"))], 1002).to_vec();
+        let mut neg_mid =
+            make_idempotent_batch(88, 0, -2, false, &[(b"kn1", Some(b"vn1"))], 1003).to_vec();
+        let mut seq2 =
+            make_idempotent_batch(88, 0, 2, false, &[(b"k2", Some(b"v2"))], 1004).to_vec();
+        let mut items2: Vec<&mut [u8]> = vec![&mut seq1, &mut neg_mid, &mut seq2];
+        let mut results2 = Vec::new();
+        log.append_client_batches_group_mut(&mut items2, 1, true, &mut results2);
+        assert_eq!(results2.len(), 3);
+        assert_eq!(results2[0].as_ref().unwrap().base_offset, 1);
+        assert!(matches!(
+            results2[1],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 2,
+                actual: -2
+            })
+        ));
+        assert_eq!(results2[2].as_ref().unwrap().base_offset, 2);
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Case 3: pipelined [NO_SEQUENCE, base_sequence=-2, seq=3] on an existing idempotent
+        // producer rejects -2 via committed state and accepts seq=3.
+        let mut no_seq =
+            make_idempotent_batch(88, 0, NO_SEQUENCE, false, &[(b"kns", Some(b"vns"))], 1005)
+                .to_vec();
+        let mut neg_after_noseq =
+            make_idempotent_batch(88, 0, -2, false, &[(b"kn2", Some(b"vn2"))], 1006).to_vec();
+        let mut seq3 =
+            make_idempotent_batch(88, 0, 3, false, &[(b"k3", Some(b"v3"))], 1007).to_vec();
+        let mut items3: Vec<&mut [u8]> = vec![&mut no_seq, &mut neg_after_noseq, &mut seq3];
+        let mut results3 = Vec::new();
+        log.append_client_batches_group_mut(&mut items3, 1, true, &mut results3);
+        assert_eq!(results3.len(), 3);
+        assert_eq!(results3[0].as_ref().unwrap().base_offset, 3);
+        assert!(matches!(
+            results3[1],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 3,
+                actual: -2
+            })
+        ));
+        assert_eq!(results3[2].as_ref().unwrap().base_offset, 4);
+        assert_eq!(log.log_end_offset(), 5);
+    }
+
+    #[test]
     fn force_roll_segment_flushes_closing_indexes() {
         let tmp = TempDir::new().unwrap();
         let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
