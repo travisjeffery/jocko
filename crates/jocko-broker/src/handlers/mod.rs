@@ -55,6 +55,8 @@ pub struct ConnectionState {
 pub enum DispatchResult {
     /// Send this encoded response payload (without the 4-byte length prefix).
     Reply(Bytes),
+    /// Send a framed `FetchResponse` plan (already length-prefixed; eligible for zero-copy `sendfile`).
+    FetchPlan(messaging::FetchWirePlan),
     /// Produce with `acks == 0` expects NO response on the wire.
     NoReply,
     /// Protocol or authentication error requiring the server to close the connection.
@@ -198,13 +200,8 @@ pub async fn dispatch_request(
         }
         ApiKey::Fetch => {
             let req = FetchRequest::decode(&mut cursor, api_version)?;
-            let resp = messaging::handle_fetch(broker, &ctx, req).await;
-            Ok(DispatchResult::Reply(encode_response(
-                api_key,
-                api_version,
-                ctx.correlation_id,
-                &resp,
-            )?))
+            let plan = messaging::handle_fetch_plan(broker, &ctx, req).await?;
+            Ok(DispatchResult::FetchPlan(plan))
         }
         ApiKey::ListOffsets => {
             let req = ListOffsetsRequest::decode(&mut cursor, api_version)?;

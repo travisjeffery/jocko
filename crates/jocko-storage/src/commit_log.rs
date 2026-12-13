@@ -53,6 +53,17 @@ pub struct ReadResult {
     pub aborted_transactions: Vec<AbortedTransaction>,
 }
 
+/// Result of locating contiguous segment file slices for zero-copy streaming of a partition read.
+#[derive(Debug, Clone)]
+pub struct ReadSlicesResult {
+    pub slices: Vec<SegmentSlice>,
+    pub total_bytes: usize,
+    pub high_watermark: i64,
+    pub last_stable_offset: i64,
+    pub log_start_offset: i64,
+    pub aborted_transactions: Vec<AbortedTransaction>,
+}
+
 /// Special Kafka `ListOffsets` timestamp constants.
 pub const EARLIEST_TIMESTAMP: i64 = -2;
 pub const LATEST_TIMESTAMP: i64 = -1;
@@ -427,18 +438,16 @@ impl PartitionLog {
         Ok(new_leo)
     }
 
-    /// Read RecordBatch v2 frames starting at `fetch_offset` respecting `isolation_level` and `max_bytes`.
-    ///
-    /// When `is_follower` is true, reads up to LEO instead of HW/LSO so followers can replicate
-    /// uncommitted leader records and advance HW.
-    pub fn read(
+    /// Locate contiguous segment file slice(s) starting at `fetch_offset` respecting
+    /// `isolation_level` and `max_bytes`, without copying record bytes into user space.
+    pub fn read_slices(
         &self,
         fetch_offset: i64,
         max_bytes: usize,
         isolation_level: IsolationLevel,
         is_follower: bool,
         allow_single_oversize: bool,
-    ) -> Result<ReadResult> {
+    ) -> Result<ReadSlicesResult> {
         let g = self.inner.read();
         let leo = g
             .segments
@@ -469,8 +478,9 @@ impl PartitionLog {
         };
 
         if fetch_offset >= max_visible_offset || max_bytes == 0 {
-            return Ok(ReadResult {
-                records: Bytes::new(),
+            return Ok(ReadSlicesResult {
+                slices: Vec::new(),
+                total_bytes: 0,
                 high_watermark: hw,
                 last_stable_offset: lso,
                 log_start_offset: g.log_start_offset,
@@ -478,9 +488,7 @@ impl PartitionLog {
             });
         }
 
-        // Locate contiguous file slice(s) under the read lock, then release the lock before file I/O.
-        let mut first_slice: Option<SegmentSlice> = None;
-        let mut extra_slices: Vec<SegmentSlice> = Vec::new();
+        let mut slices = Vec::new();
         let mut total_bytes = 0usize;
         let mut cursor_offset = fetch_offset;
         let mut remaining = max_bytes;
@@ -506,11 +514,7 @@ impl PartitionLog {
             };
             cursor_offset = slice.next_offset;
             total_bytes += slice.len;
-            if first_slice.is_none() {
-                first_slice = Some(slice);
-            } else {
-                extra_slices.push(slice);
-            }
+            slices.push(slice);
             if total_bytes >= max_bytes {
                 break;
             }
@@ -524,17 +528,44 @@ impl PartitionLog {
             } else {
                 Vec::new()
             };
-        let log_start_offset = g.log_start_offset;
-        drop(g);
 
-        let records = match (first_slice, extra_slices.is_empty()) {
-            (None, _) => Bytes::new(),
-            (Some(slice), true) => slice.read_bytes()?,
-            (Some(first), false) => {
-                let mut buf = vec![0u8; total_bytes];
-                first.read_into(&mut buf[..first.len])?;
-                let mut offset = first.len;
-                for slice in &extra_slices {
+        Ok(ReadSlicesResult {
+            slices,
+            total_bytes,
+            high_watermark: hw,
+            last_stable_offset: lso,
+            log_start_offset: g.log_start_offset,
+            aborted_transactions,
+        })
+    }
+
+    /// Read RecordBatch v2 frames starting at `fetch_offset` respecting `isolation_level` and `max_bytes`.
+    ///
+    /// When `is_follower` is true, reads up to LEO instead of HW/LSO so followers can replicate
+    /// uncommitted leader records and advance HW.
+    pub fn read(
+        &self,
+        fetch_offset: i64,
+        max_bytes: usize,
+        isolation_level: IsolationLevel,
+        is_follower: bool,
+        allow_single_oversize: bool,
+    ) -> Result<ReadResult> {
+        let located = self.read_slices(
+            fetch_offset,
+            max_bytes,
+            isolation_level,
+            is_follower,
+            allow_single_oversize,
+        )?;
+
+        let records = match located.slices.as_slice() {
+            [] => Bytes::new(),
+            [single] => single.read_bytes()?,
+            many => {
+                let mut buf = vec![0u8; located.total_bytes];
+                let mut offset = 0usize;
+                for slice in many {
                     slice.read_into(&mut buf[offset..offset + slice.len])?;
                     offset += slice.len;
                 }
@@ -544,10 +575,10 @@ impl PartitionLog {
 
         Ok(ReadResult {
             records,
-            high_watermark: hw,
-            last_stable_offset: lso,
-            log_start_offset,
-            aborted_transactions,
+            high_watermark: located.high_watermark,
+            last_stable_offset: located.last_stable_offset,
+            log_start_offset: located.log_start_offset,
+            aborted_transactions: located.aborted_transactions,
         })
     }
 

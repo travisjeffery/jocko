@@ -1,15 +1,162 @@
 use crate::broker::BrokerState;
+use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment};
 use crate::handlers::{ConnectionState, DispatchResult, dispatch_request};
 use bytes::Bytes;
 use jocko_security::{Principal, extract_peer_principal};
+use std::future::Future;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
 /// Maximum incoming Kafka wire frame size (128 MiB guard).
 const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
+
+/// Minimum file payload size to use `sendfile()` instead of a single buffered `write_all`.
+#[cfg(target_os = "linux")]
+const SENDFILE_MIN_BYTES: usize = 4096;
+
+trait FrameTransport: AsyncRead + AsyncWrite + Unpin {
+    fn write_fetch_plan<'a>(
+        &'a mut self,
+        plan: &'a FetchWirePlan,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'a;
+}
+
+impl FrameTransport for TcpStream {
+    async fn write_fetch_plan(&mut self, plan: &FetchWirePlan) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if plan.file_bytes >= SENDFILE_MIN_BYTES {
+                let has_trailing_bytes = matches!(
+                    plan.segments.last(),
+                    Some(FetchWireSegment::Bytes(b)) if !b.is_empty()
+                );
+                let last_idx = plan.segments.len().saturating_sub(1);
+                for (idx, seg) in plan.segments.iter().enumerate() {
+                    match seg {
+                        FetchWireSegment::Bytes(b) => {
+                            if b.is_empty() {
+                                continue;
+                            }
+                            if idx < last_idx && has_trailing_bytes {
+                                send_more_all(self, b).await?;
+                            } else {
+                                self.write_all(b).await?;
+                            }
+                        }
+                        FetchWireSegment::File(slice) => {
+                            if slice.len > 0 {
+                                sendfile_all(self, &slice.file, slice.position, slice.len).await?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let framed = plan.to_framed_bytes()?;
+        self.write_all(&framed).await?;
+        Ok(())
+    }
+}
+
+impl FrameTransport for TlsStream<TcpStream> {
+    async fn write_fetch_plan(&mut self, plan: &FetchWirePlan) -> anyhow::Result<()> {
+        let framed = plan.to_framed_bytes()?;
+        self.write_all(&framed).await?;
+        self.flush().await?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn send_more_all(stream: &TcpStream, mut data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    while !data.is_empty() {
+        let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
+            // SAFETY: `fd` is a valid open socket descriptor borrowed from `stream` and `data`
+            // is a valid byte slice for the duration of this call.
+            let n = unsafe {
+                libc::send(
+                    fd,
+                    data.as_ptr().cast(),
+                    data.len(),
+                    libc::MSG_MORE | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+        match res {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream.writable().await?;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn sendfile_all(
+    stream: &TcpStream,
+    file: &std::fs::File,
+    mut offset: u64,
+    mut remaining: usize,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let out_fd = stream.as_raw_fd();
+    let in_fd = file.as_raw_fd();
+    while remaining > 0 {
+        let mut off = libc::off_t::try_from(offset).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow")
+        })?;
+        let chunk = remaining.min(0x7ffff000);
+        let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
+            // SAFETY: `out_fd` and `in_fd` are valid open file descriptors borrowed for the
+            // duration of this call, and `off` is a valid mutable stack variable.
+            let n = unsafe { libc::sendfile(out_fd, in_fd, &mut off, chunk) };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+        match res {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "sendfile reached unexpected EOF",
+                ));
+            }
+            Ok(n) => {
+                offset += n as u64;
+                remaining -= n;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream.writable().await?;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 pub async fn serve_kafka_listener(
     listener: TcpListener,
@@ -80,7 +227,7 @@ async fn run_connection<S>(
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: FrameTransport,
 {
     let mut len_buf = [0u8; 4];
     loop {
@@ -120,6 +267,9 @@ where
         match frame {
             DispatchResult::Reply(reply) => {
                 write_frame(&mut stream, &reply).await?;
+            }
+            DispatchResult::FetchPlan(plan) => {
+                stream.write_fetch_plan(&plan).await?;
             }
             DispatchResult::NoReply => {}
             DispatchResult::CloseWithReply(reply) => {

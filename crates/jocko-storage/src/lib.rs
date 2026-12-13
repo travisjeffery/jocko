@@ -13,7 +13,7 @@ pub use batch::{build_control_batch, encode_simple_batch, parse_batch_v2_header}
 pub use cleaner::{CleanupStats, disk_usage_percent};
 pub use commit_log::{
     AppendResult, EARLIEST_LOCAL_TIMESTAMP, EARLIEST_TIMESTAMP, IsolationLevel, LATEST_TIMESTAMP,
-    MAX_TIMESTAMP, PartitionLog, ReadResult, now_epoch_ms, partition_dir,
+    MAX_TIMESTAMP, PartitionLog, ReadResult, ReadSlicesResult, now_epoch_ms, partition_dir,
 };
 pub use config::{CleanupPolicy, CompressionConfig, LogConfig, TimestampTypeConfig};
 pub use error::{Result, StorageError};

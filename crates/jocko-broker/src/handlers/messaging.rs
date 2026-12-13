@@ -2,13 +2,11 @@ use crate::broker::BrokerState;
 use crate::fetch_session::{CachedFetchPartition, FetchPartitionKey};
 use crate::handlers::RequestContext;
 use crate::protocol_versions::advertised_api_versions;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use jocko_security::{AclOperation, ResourceType};
-use jocko_storage::IsolationLevel;
+use jocko_storage::{IsolationLevel, SegmentSlice};
 use kafka_protocol::error::ResponseError;
-use kafka_protocol::messages::fetch_response::{
-    AbortedTransaction as WireAbortedTxn, FetchableTopicResponse, PartitionData,
-};
+use kafka_protocol::messages::fetch_response::AbortedTransaction as WireAbortedTxn;
 use kafka_protocol::messages::list_offsets_response::{
     ListOffsetsPartitionResponse, ListOffsetsTopicResponse,
 };
@@ -22,13 +20,276 @@ use kafka_protocol::messages::produce_response::{PartitionProduceResponse, Topic
 use kafka_protocol::messages::{
     ApiVersionsRequest, ApiVersionsResponse, FetchRequest, FetchResponse, ListOffsetsRequest,
     ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetForLeaderEpochRequest,
-    OffsetForLeaderEpochResponse, ProduceRequest, ProduceResponse, TopicName,
+    OffsetForLeaderEpochResponse, ProduceRequest, ProduceResponse, ResponseHeader, TopicName,
 };
-use kafka_protocol::protocol::StrBytes;
+use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// A piece of a framed `FetchResponse` wire payload: either small in-memory header/trailer bytes
+/// or a contiguous log segment file range eligible for zero-copy `sendfile`.
+#[derive(Debug, Clone)]
+pub enum FetchWireSegment {
+    Bytes(Bytes),
+    File(SegmentSlice),
+}
+
+/// Complete framed Kafka `FetchResponse` wire plan, including the leading 4-byte frame length
+/// prefix inside the first `Bytes` segment.
+#[derive(Debug, Clone)]
+pub struct FetchWirePlan {
+    pub framed_len: usize,
+    pub file_bytes: usize,
+    pub segments: Vec<FetchWireSegment>,
+}
+
+impl FetchWirePlan {
+    /// Materialize the wire plan into a single framed buffer (used for TLS, non-Linux targets,
+    /// small fetches, and wire-parity tests).
+    pub fn to_framed_bytes(&self) -> anyhow::Result<Bytes> {
+        if self.file_bytes == 0
+            && self.segments.len() == 1
+            && let FetchWireSegment::Bytes(b) = &self.segments[0]
+        {
+            return Ok(b.clone());
+        }
+        let mut buf = vec![0u8; self.framed_len];
+        let mut offset = 0usize;
+        for seg in &self.segments {
+            match seg {
+                FetchWireSegment::Bytes(b) => {
+                    buf[offset..offset + b.len()].copy_from_slice(b);
+                    offset += b.len();
+                }
+                FetchWireSegment::File(slice) => {
+                    slice.read_into(&mut buf[offset..offset + slice.len])?;
+                    offset += slice.len;
+                }
+            }
+        }
+        debug_assert_eq!(offset, self.framed_len);
+        Ok(Bytes::from(buf))
+    }
+}
+
+enum PartitionRecordsPlan {
+    Empty,
+    Slices {
+        slices: Vec<SegmentSlice>,
+        total_bytes: usize,
+    },
+}
+
+struct FetchPartitionPlan {
+    partition_index: i32,
+    error_code: i16,
+    high_watermark: i64,
+    last_stable_offset: i64,
+    log_start_offset: i64,
+    aborted_transactions: Option<Vec<WireAbortedTxn>>,
+    records: PartitionRecordsPlan,
+}
+
+impl FetchPartitionPlan {
+    fn has_records(&self) -> bool {
+        matches!(
+            self.records,
+            PartitionRecordsPlan::Slices { total_bytes, .. } if total_bytes > 0
+        )
+    }
+}
+
+struct FetchTopicPlan {
+    topic: String,
+    topic_id: Uuid,
+    partitions: Vec<FetchPartitionPlan>,
+}
+
+#[inline]
+fn put_uvarint(buf: &mut BytesMut, mut v: u32) {
+    while v >= 0x80 {
+        buf.put_u8(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    buf.put_u8(v as u8);
+}
+
+fn encode_fetch_wire_plan(
+    api_version: i16,
+    correlation_id: i32,
+    throttle_time_ms: i32,
+    error_code: i16,
+    session_id: i32,
+    topics: Vec<FetchTopicPlan>,
+) -> anyhow::Result<FetchWirePlan> {
+    if !(4..=18).contains(&api_version) {
+        anyhow::bail!("unsupported FetchResponse version {api_version}");
+    }
+    let flexible = api_version >= 12;
+    let mut buf = BytesMut::with_capacity(256);
+    // Reserve leading 4-byte Kafka frame length (patched once payload_len is known).
+    buf.put_i32(0);
+
+    let hdr = ResponseHeader::default().with_correlation_id(correlation_id);
+    hdr.encode(&mut buf, FetchResponse::header_version(api_version))?;
+
+    buf.put_i32(throttle_time_ms);
+    if api_version >= 7 {
+        buf.put_i16(error_code);
+        buf.put_i32(session_id);
+    }
+
+    if flexible {
+        put_uvarint(&mut buf, u32::try_from(topics.len() + 1)?);
+    } else {
+        buf.put_i32(i32::try_from(topics.len())?);
+    }
+
+    let mut first_buf: Option<BytesMut> = None;
+    let mut segments: Vec<FetchWireSegment> = Vec::with_capacity(3);
+    let mut payload_len = 0usize;
+    let mut file_bytes = 0usize;
+
+    let flush_buf = |buf: &mut BytesMut,
+                     first_buf: &mut Option<BytesMut>,
+                     segments: &mut Vec<FetchWireSegment>,
+                     payload_len: &mut usize| {
+        if first_buf.is_none() && segments.is_empty() {
+            let taken = buf.split();
+            *payload_len += taken.len() - 4;
+            *first_buf = Some(taken);
+            segments.push(FetchWireSegment::Bytes(Bytes::new()));
+        } else if !buf.is_empty() {
+            let taken = buf.split().freeze();
+            *payload_len += taken.len();
+            segments.push(FetchWireSegment::Bytes(taken));
+        }
+    };
+
+    for topic in topics {
+        if api_version <= 12 {
+            let name_bytes = topic.topic.as_bytes();
+            if flexible {
+                put_uvarint(&mut buf, u32::try_from(name_bytes.len() + 1)?);
+            } else {
+                buf.put_i16(i16::try_from(name_bytes.len())?);
+            }
+            buf.put_slice(name_bytes);
+        }
+        if api_version >= 13 {
+            buf.put_slice(topic.topic_id.as_bytes());
+        }
+
+        if flexible {
+            put_uvarint(&mut buf, u32::try_from(topic.partitions.len() + 1)?);
+        } else {
+            buf.put_i32(i32::try_from(topic.partitions.len())?);
+        }
+
+        for part in topic.partitions {
+            buf.put_i32(part.partition_index);
+            buf.put_i16(part.error_code);
+            buf.put_i64(part.high_watermark);
+            buf.put_i64(part.last_stable_offset);
+            if api_version >= 5 {
+                buf.put_i64(part.log_start_offset);
+            }
+
+            match &part.aborted_transactions {
+                None => {
+                    if flexible {
+                        put_uvarint(&mut buf, 0);
+                    } else {
+                        buf.put_i32(-1);
+                    }
+                }
+                Some(list) => {
+                    if flexible {
+                        put_uvarint(&mut buf, u32::try_from(list.len() + 1)?);
+                    } else {
+                        buf.put_i32(i32::try_from(list.len())?);
+                    }
+                    for ab in list {
+                        buf.put_i64(ab.producer_id.0);
+                        buf.put_i64(ab.first_offset);
+                        if flexible {
+                            put_uvarint(&mut buf, 0);
+                        }
+                    }
+                }
+            }
+
+            if api_version >= 11 {
+                // preferred_read_replica = -1
+                buf.put_i32(-1);
+            }
+
+            match part.records {
+                PartitionRecordsPlan::Empty => {
+                    if flexible {
+                        put_uvarint(&mut buf, 1);
+                    } else {
+                        buf.put_i32(0);
+                    }
+                }
+                PartitionRecordsPlan::Slices {
+                    slices,
+                    total_bytes,
+                } => {
+                    if flexible {
+                        put_uvarint(&mut buf, u32::try_from(total_bytes + 1)?);
+                    } else {
+                        buf.put_i32(i32::try_from(total_bytes)?);
+                    }
+                    flush_buf(&mut buf, &mut first_buf, &mut segments, &mut payload_len);
+                    for slice in slices {
+                        payload_len += slice.len;
+                        file_bytes += slice.len;
+                        segments.push(FetchWireSegment::File(slice));
+                    }
+                }
+            }
+
+            if flexible {
+                put_uvarint(&mut buf, 0);
+            }
+        }
+
+        if flexible {
+            put_uvarint(&mut buf, 0);
+        }
+    }
+
+    if flexible {
+        put_uvarint(&mut buf, 0);
+    }
+
+    if let Some(mut first) = first_buf {
+        if !buf.is_empty() {
+            let tail = buf.freeze();
+            payload_len += tail.len();
+            segments.push(FetchWireSegment::Bytes(tail));
+        }
+        let frame_len = i32::try_from(payload_len)
+            .map_err(|_| anyhow::anyhow!("FetchResponse exceeds i32::MAX"))?;
+        first[0..4].copy_from_slice(&frame_len.to_be_bytes());
+        segments[0] = FetchWireSegment::Bytes(first.freeze());
+    } else {
+        payload_len = buf.len() - 4;
+        let frame_len = i32::try_from(payload_len)
+            .map_err(|_| anyhow::anyhow!("FetchResponse exceeds i32::MAX"))?;
+        buf[0..4].copy_from_slice(&frame_len.to_be_bytes());
+        segments.push(FetchWireSegment::Bytes(buf.freeze()));
+    }
+
+    Ok(FetchWirePlan {
+        framed_len: payload_len + 4,
+        file_bytes,
+        segments,
+    })
+}
 
 pub fn handle_api_versions(_ctx: &RequestContext, _req: ApiVersionsRequest) -> ApiVersionsResponse {
     ApiVersionsResponse::default()
@@ -435,11 +696,11 @@ fn produce_err(index: i32, err: ResponseError) -> PartitionProduceResponse {
         .with_log_start_offset(-1)
 }
 
-pub async fn handle_fetch(
+pub async fn handle_fetch_plan(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
     req: FetchRequest,
-) -> FetchResponse {
+) -> anyhow::Result<FetchWirePlan> {
     let replica_id = if ctx.api_version >= 15 {
         req.replica_state.replica_id.0
     } else {
@@ -507,9 +768,14 @@ pub async fn handle_fetch(
                 resolved.partitions,
             ),
             Err(err) => {
-                return FetchResponse::default()
-                    .with_error_code(err.code())
-                    .with_session_id(0);
+                return encode_fetch_wire_plan(
+                    ctx.api_version,
+                    ctx.correlation_id,
+                    0,
+                    err.code(),
+                    0,
+                    Vec::new(),
+                );
             }
         }
     } else {
@@ -574,9 +840,8 @@ pub async fn handle_fetch(
     // For incremental fetch sessions (KIP-227), omit unchanged empty/error-free partitions.
     if is_incremental {
         responses.retain_mut(|t| {
-            t.partitions.retain(|p| {
-                p.error_code != 0 || p.records.as_ref().map(|r| !r.is_empty()).unwrap_or(false)
-            });
+            t.partitions
+                .retain(|p| p.error_code != 0 || p.has_records());
             !t.partitions.is_empty()
         });
     }
@@ -599,11 +864,14 @@ pub async fn handle_fetch(
         )
     };
 
-    FetchResponse::default()
-        .with_throttle_time_ms(throttle_ms)
-        .with_error_code(0)
-        .with_session_id(session_id)
-        .with_responses(responses)
+    encode_fetch_wire_plan(
+        ctx.api_version,
+        ctx.correlation_id,
+        throttle_ms,
+        0,
+        session_id,
+        responses,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,7 +884,7 @@ fn execute_fetch_pass(
     max_bytes: usize,
     replica_id: i32,
 ) -> (
-    Vec<FetchableTopicResponse>,
+    Vec<FetchTopicPlan>,
     usize,
     bool,
     Vec<Arc<tokio::sync::Notify>>,
@@ -627,7 +895,7 @@ fn execute_fetch_pass(
     // Group response partitions by (topic_name, topic_id) preserving order.
     let mut topic_order: Vec<(String, Uuid)> = Vec::new();
     let mut seen_topics: HashSet<(String, Uuid)> = HashSet::new();
-    let mut grouped: BTreeMap<(String, Uuid), Vec<PartitionData>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String, Uuid), Vec<FetchPartitionPlan>> = BTreeMap::new();
     let mut total_bytes = 0usize;
     let mut has_error = false;
     let mut waiters: Vec<Arc<tokio::sync::Notify>> = Vec::new();
@@ -694,7 +962,7 @@ fn execute_fetch_pass(
                         remaining_budget
                     };
                     let allow_oversize = total_bytes == 0;
-                    match log.read(
+                    match log.read_slices(
                         fpart.fetch_offset,
                         part_budget,
                         isolation,
@@ -702,7 +970,7 @@ fn execute_fetch_pass(
                         allow_oversize,
                     ) {
                         Ok(res) => {
-                            total_bytes += res.records.len();
+                            total_bytes += res.total_bytes;
                             let aborted =
                                 if isolation == IsolationLevel::ReadCommitted && !is_follower {
                                     Some(
@@ -718,24 +986,35 @@ fn execute_fetch_pass(
                                 } else {
                                     None
                                 };
-                            PartitionData::default()
-                                .with_partition_index(key.partition)
-                                .with_error_code(0)
-                                .with_high_watermark(res.high_watermark)
-                                .with_last_stable_offset(res.last_stable_offset)
-                                .with_log_start_offset(res.log_start_offset)
-                                .with_aborted_transactions(aborted)
-                                .with_records(Some(res.records))
+                            let records = if res.total_bytes == 0 {
+                                PartitionRecordsPlan::Empty
+                            } else {
+                                PartitionRecordsPlan::Slices {
+                                    slices: res.slices,
+                                    total_bytes: res.total_bytes,
+                                }
+                            };
+                            FetchPartitionPlan {
+                                partition_index: key.partition,
+                                error_code: 0,
+                                high_watermark: res.high_watermark,
+                                last_stable_offset: res.last_stable_offset,
+                                log_start_offset: res.log_start_offset,
+                                aborted_transactions: aborted,
+                                records,
+                            }
                         }
                         Err(e) => {
                             has_error = true;
-                            PartitionData::default()
-                                .with_partition_index(key.partition)
-                                .with_error_code(e.to_kafka_error().code())
-                                .with_high_watermark(log.high_watermark())
-                                .with_last_stable_offset(log.last_stable_offset())
-                                .with_log_start_offset(log.log_start_offset())
-                                .with_records(Some(Bytes::new()))
+                            FetchPartitionPlan {
+                                partition_index: key.partition,
+                                error_code: e.to_kafka_error().code(),
+                                high_watermark: log.high_watermark(),
+                                last_stable_offset: log.last_stable_offset(),
+                                log_start_offset: log.log_start_offset(),
+                                aborted_transactions: Some(Vec::new()),
+                                records: PartitionRecordsPlan::Empty,
+                            }
                         }
                     }
                 } else {
@@ -761,25 +1040,31 @@ fn execute_fetch_pass(
 
     let responses = topic_order
         .into_iter()
-        .map(|(name, tid)| {
-            let parts = grouped.remove(&(name.clone(), tid)).unwrap_or_default();
-            FetchableTopicResponse::default()
-                .with_topic(TopicName::from(StrBytes::from_string(name)))
-                .with_topic_id(tid)
-                .with_partitions(parts)
+        .map(|(topic, topic_id)| {
+            let partitions = grouped
+                .remove(&(topic.clone(), topic_id))
+                .unwrap_or_default();
+            FetchTopicPlan {
+                topic,
+                topic_id,
+                partitions,
+            }
         })
         .collect();
 
     (responses, total_bytes, has_error, waiters)
 }
 
-fn fetch_part_err(partition: i32, err: ResponseError) -> PartitionData {
-    PartitionData::default()
-        .with_partition_index(partition)
-        .with_error_code(err.code())
-        .with_high_watermark(-1)
-        .with_last_stable_offset(-1)
-        .with_log_start_offset(-1)
+fn fetch_part_err(partition: i32, err: ResponseError) -> FetchPartitionPlan {
+    FetchPartitionPlan {
+        partition_index: partition,
+        error_code: err.code(),
+        high_watermark: -1,
+        last_stable_offset: -1,
+        log_start_offset: -1,
+        aborted_transactions: Some(Vec::new()),
+        records: PartitionRecordsPlan::Empty,
+    }
 }
 
 pub fn handle_list_offsets(
@@ -940,4 +1225,159 @@ pub fn handle_offset_for_leader_epoch(
     OffsetForLeaderEpochResponse::default()
         .with_throttle_time_ms(0)
         .with_topics(topic_resps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+    use std::fs::{self, File};
+    use tempfile::TempDir;
+
+    #[test]
+    fn fetch_wire_plan_matches_kafka_protocol_byte_for_byte_all_versions() {
+        let tmp = TempDir::new().unwrap();
+        let path1 = tmp.path().join("seg1.log");
+        let path2 = tmp.path().join("seg2.log");
+        let rec1 = b"record-batch-payload-one-0123456789".to_vec();
+        let rec2 = b"second-segment-batch-payload-abcdef".to_vec();
+        fs::write(&path1, &rec1).unwrap();
+        fs::write(&path2, &rec2).unwrap();
+        let f1 = Arc::new(File::open(&path1).unwrap());
+        let f2 = Arc::new(File::open(&path2).unwrap());
+
+        let tid1 = Uuid::new_v4();
+        let tid2 = Uuid::new_v4();
+
+        for version in 4..=17 {
+            let session_id = if version >= 7 { 42 } else { 0 };
+            let aborted = vec![
+                WireAbortedTxn::default()
+                    .with_producer_id(77.into())
+                    .with_first_offset(10),
+            ];
+            let mut combined = rec1.clone();
+            combined.extend_from_slice(&rec2);
+
+            let plan = encode_fetch_wire_plan(
+                version,
+                12345,
+                5,
+                0,
+                session_id,
+                vec![
+                    FetchTopicPlan {
+                        topic: "orders".to_string(),
+                        topic_id: tid1,
+                        partitions: vec![
+                            FetchPartitionPlan {
+                                partition_index: 0,
+                                error_code: 0,
+                                high_watermark: 100,
+                                last_stable_offset: 95,
+                                log_start_offset: 2,
+                                aborted_transactions: Some(aborted.clone()),
+                                records: PartitionRecordsPlan::Slices {
+                                    slices: vec![
+                                        SegmentSlice {
+                                            file: Arc::clone(&f1),
+                                            log_path: path1.clone(),
+                                            position: 0,
+                                            len: rec1.len(),
+                                            next_offset: 50,
+                                        },
+                                        SegmentSlice {
+                                            file: Arc::clone(&f2),
+                                            log_path: path2.clone(),
+                                            position: 0,
+                                            len: rec2.len(),
+                                            next_offset: 95,
+                                        },
+                                    ],
+                                    total_bytes: combined.len(),
+                                },
+                            },
+                            FetchPartitionPlan {
+                                partition_index: 1,
+                                error_code: 0,
+                                high_watermark: 10,
+                                last_stable_offset: 10,
+                                log_start_offset: 0,
+                                aborted_transactions: None,
+                                records: PartitionRecordsPlan::Empty,
+                            },
+                        ],
+                    },
+                    FetchTopicPlan {
+                        topic: "payments".to_string(),
+                        topic_id: tid2,
+                        partitions: vec![fetch_part_err(0, ResponseError::NotLeaderOrFollower)],
+                    },
+                ],
+            )
+            .unwrap();
+
+            let actual = plan.to_framed_bytes().unwrap();
+
+            let expected_resp = FetchResponse::default()
+                .with_throttle_time_ms(5)
+                .with_error_code(0)
+                .with_session_id(session_id)
+                .with_responses(vec![
+                    FetchableTopicResponse::default()
+                        .with_topic(TopicName::from(StrBytes::from_static_str("orders")))
+                        .with_topic_id(tid1)
+                        .with_partitions(vec![
+                            PartitionData::default()
+                                .with_partition_index(0)
+                                .with_error_code(0)
+                                .with_high_watermark(100)
+                                .with_last_stable_offset(95)
+                                .with_log_start_offset(2)
+                                .with_aborted_transactions(Some(aborted))
+                                .with_records(Some(Bytes::from(combined))),
+                            PartitionData::default()
+                                .with_partition_index(1)
+                                .with_error_code(0)
+                                .with_high_watermark(10)
+                                .with_last_stable_offset(10)
+                                .with_log_start_offset(0)
+                                .with_aborted_transactions(None)
+                                .with_records(Some(Bytes::new())),
+                        ]),
+                    FetchableTopicResponse::default()
+                        .with_topic(TopicName::from(StrBytes::from_static_str("payments")))
+                        .with_topic_id(tid2)
+                        .with_partitions(vec![
+                            PartitionData::default()
+                                .with_partition_index(0)
+                                .with_error_code(ResponseError::NotLeaderOrFollower.code())
+                                .with_high_watermark(-1)
+                                .with_last_stable_offset(-1)
+                                .with_log_start_offset(-1),
+                        ]),
+                ]);
+
+            let mut expected_payload = BytesMut::new();
+            ResponseHeader::default()
+                .with_correlation_id(12345)
+                .encode(
+                    &mut expected_payload,
+                    FetchResponse::header_version(version),
+                )
+                .unwrap();
+            expected_resp
+                .encode(&mut expected_payload, version)
+                .unwrap();
+            let mut expected_framed = BytesMut::with_capacity(4 + expected_payload.len());
+            expected_framed.put_i32(expected_payload.len() as i32);
+            expected_framed.put_slice(&expected_payload);
+
+            assert_eq!(
+                actual.as_ref(),
+                expected_framed.as_ref(),
+                "wire mismatch on FetchResponse v{version}"
+            );
+        }
+    }
 }
