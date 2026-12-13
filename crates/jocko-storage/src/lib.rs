@@ -810,4 +810,62 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn unclean_reopen_rebuilds_partial_buffered_indexes() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LogConfig {
+            index_interval_bytes: 1,
+            ..LogConfig::default()
+        };
+        let log = PartitionLog::open(tmp.path(), cfg.clone()).unwrap();
+        for i in 0..10i64 {
+            let b = encode_simple_batch(
+                &[(Some(format!("k{i}").as_bytes()), Some(b"payload"))],
+                1000 + i * 10,
+                Compression::None,
+            )
+            .unwrap();
+            log.append_client_batches(&b, 1, true).unwrap();
+        }
+        drop(log);
+
+        // Simulate SIGKILL leaving non-empty but truncated .index/.timeindex files behind .log.
+        let idx_path = tmp.path().join("00000000000000000000.index");
+        let tidx_path = tmp.path().join("00000000000000000000.timeindex");
+        let full_idx_len = std::fs::metadata(&idx_path).unwrap().len();
+        let full_tidx_len = std::fs::metadata(&tidx_path).unwrap().len();
+        assert_eq!(full_idx_len, 10 * index::OFFSET_INDEX_ENTRY_SIZE as u64);
+        assert_eq!(full_tidx_len, 10 * index::TIME_INDEX_ENTRY_SIZE as u64);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&idx_path)
+            .unwrap()
+            .set_len(index::OFFSET_INDEX_ENTRY_SIZE as u64)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tidx_path)
+            .unwrap()
+            .set_len(index::TIME_INDEX_ENTRY_SIZE as u64)
+            .unwrap();
+
+        let reopened = PartitionLog::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.log_end_offset(), 10);
+        assert_eq!(
+            std::fs::metadata(&idx_path).unwrap().len(),
+            full_idx_len,
+            "offset index must be rebuilt to cover all valid batches"
+        );
+        assert_eq!(
+            std::fs::metadata(&tidx_path).unwrap().len(),
+            full_tidx_len,
+            "time index must be rebuilt to cover all valid batches"
+        );
+        let (off, ts, _) = reopened
+            .list_offsets(1050, IsolationLevel::ReadUncommitted)
+            .unwrap();
+        assert_eq!((off, ts), (5, 1050));
+    }
 }

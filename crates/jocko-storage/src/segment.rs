@@ -255,17 +255,15 @@ impl Segment {
             }
             file.seek(SeekFrom::End(0))?;
         } else {
-            // Full scan: validate every frame and rebuild indexes if empty/stale or after crash.
+            // Full scan: validate every frame and rebuild indexes cleanly after an unclean shutdown
+            // (ensuring any buffered index entries not yet flushed before a crash are restored).
             let _ = fs::remove_file(&recovery_path);
             let mut raw = Vec::with_capacity(file_len as usize);
             file.seek(SeekFrom::Start(0))?;
             file.read_to_end(&mut raw)?;
 
-            let rebuild_indexes = offset_index.is_empty();
-            if rebuild_indexes {
-                offset_index.clear()?;
-                time_index.clear()?;
-            }
+            offset_index.clear()?;
+            time_index.clear()?;
 
             let mut spans = Vec::new();
             let mut spans_valid = true;
@@ -301,9 +299,7 @@ impl Segment {
                             );
                             break;
                         };
-                        if rebuild_indexes
-                            && (pos == 0 || bytes_since_last_index >= index_interval_bytes)
-                        {
+                        if pos == 0 || bytes_since_last_index >= index_interval_bytes {
                             offset_index.append(meta.base_offset, pos as u64)?;
                             time_index.maybe_append(meta.max_timestamp, batch_last)?;
                             bytes_since_last_index = 0;
@@ -342,9 +338,9 @@ impl Segment {
 
             if valid_pos < file_len {
                 file.set_len(valid_pos)?;
-                offset_index.truncate_after_offset(next_offset)?;
-                time_index.truncate_after_offset(next_offset)?;
             }
+            offset_index.flush()?;
+            time_index.flush()?;
             file.seek(SeekFrom::End(0))?;
             if spans_valid {
                 batch_spans = Some(spans);
