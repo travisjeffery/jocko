@@ -43,7 +43,7 @@ ducktape-three-voter:
 		--resource-limits --timeout 900 $(DUCKTAPE_ARGS)
 
 # Produce/consume benchmark of Jocko vs Apache Kafka (containers only).
-# Extra flags pass through, e.g. make bench BENCH_ARGS="--num-records 1000000".
+# Extra flags pass through, e.g. make bench BENCH_ARGS="--num-records 500000".
 bench:
 	python3 bench/run.py --build-jobs 4 $(BENCH_ARGS)
 

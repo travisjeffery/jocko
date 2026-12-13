@@ -1,0 +1,5 @@
+# Benchmark overrides for Jocko.
+# Align initial group rebalance delay with KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0
+# in bench/compose.yml so single-consumer benchmark runs use the same 0 ms delay on
+# both brokers; all other settings remain Jocko defaults.
+group_initial_rebalance_delay_ms = 0

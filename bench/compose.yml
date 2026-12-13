@@ -7,6 +7,7 @@ name: ${BENCH_PROJECT:-jocko-bench}
 x-limits: &limits
   cpus: "${BENCH_CPUS:-4}"
   mem_limit: "${BENCH_MEM:-4g}"
+  memswap_limit: "${BENCH_MEM:-4g}"
 
 services:
   jocko:
@@ -15,6 +16,7 @@ services:
     pull_policy: never
     command:
       - broker
+      - --config=/etc/jocko/bench.toml
       - --id=1
       - --data-dir=/var/lib/jocko
       - --broker-addr=0.0.0.0:9092
@@ -23,6 +25,8 @@ services:
       - --advertised-raft-addr=jocko:9093
       - --metrics-addr=0.0.0.0:9095
       - --bootstrap
+    volumes:
+      - ./jocko.toml:/etc/jocko/bench.toml:ro
     tmpfs:
       - /var/lib/jocko
     healthcheck:
@@ -43,11 +47,13 @@ services:
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # yamllint disable-line rule:line-length
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_LOG_SEGMENT_DELETE_DELAY_MS: "0"
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
     tmpfs:
       - /etc/kafka/secrets
