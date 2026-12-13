@@ -74,14 +74,32 @@ jocko --version
 
 ### Container Image (GHCR)
 
-Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry:
+Multi-architecture container images (`linux/amd64`, `linux/arm64`) are published to the GitHub Container Registry. Stable releases publish versioned tags (`v0.2.0`, `0.2.0`, `0.2`) and `latest`:
 
 ```bash
 docker pull ghcr.io/travisjeffery/jocko:v0.2.0
-docker run --rm -p 9092:9092 -p 9095:9095 ghcr.io/travisjeffery/jocko:v0.2.0
+# or
+docker pull ghcr.io/travisjeffery/jocko:latest
 ```
 
-Stable releases publish versioned tags (`v0.2.0`, `0.2.0`, `0.2`) and `latest`.
+The image entrypoint is `jocko` with default command `broker --data-dir /var/lib/jocko --bootstrap`; it exposes `9092` (Kafka), `9093` (Raft), and `9095` (metrics/health) and stores data in the `/var/lib/jocko` volume. Run a single broker with persistent storage and an `--advertised-addr` your Kafka clients can reach:
+
+```bash
+docker run -d --name jocko \
+  -p 9092:9092 -p 9095:9095 \
+  -v jocko-data:/var/lib/jocko \
+  ghcr.io/travisjeffery/jocko:v0.2.0 \
+  broker --id 1 --data-dir /var/lib/jocko \
+  --broker-addr 0.0.0.0:9092 \
+  --advertised-addr 127.0.0.1:9092 \
+  --metrics-addr 0.0.0.0:9095 \
+  --bootstrap
+
+curl http://127.0.0.1:9095/readyz
+docker exec jocko jocko topic create --topic events --partitions 3
+```
+
+See [docs/configuration.md](docs/configuration.md#run-with-docker-published-image) for container produce/consume and cleanup commands.
 
 ## Quick Start
 
@@ -109,11 +127,31 @@ In another terminal:
 
 ### Run a 3-Node Cluster with Docker Compose
 
+The repository [`docker-compose.yml`](docker-compose.yml) builds the image from source:
+
 ```bash
 docker compose up --build
 ```
 
-Or build the standalone container image:
+To run the same 3-node cluster from the published image instead, save this as `docker-compose.override.yml` next to `docker-compose.yml` (Compose merges it automatically) and start with `--no-build`:
+
+```yaml
+services:
+  jocko-1:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+  jocko-2:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+  jocko-3:
+    image: ghcr.io/travisjeffery/jocko:v0.2.0
+```
+
+```bash
+docker compose pull
+docker compose up -d --no-build
+curl http://127.0.0.1:9095/healthz
+```
+
+Or build the standalone container image yourself:
 
 ```bash
 docker build -t travisjeffery/jocko:latest .
