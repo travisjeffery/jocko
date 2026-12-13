@@ -30,6 +30,9 @@ impl QuotaManager {
         quota_key: &str,
         bytes: usize,
     ) -> i32 {
+        if quotas.is_empty() {
+            return 0;
+        }
         let Some(limit_bps) = resolve_quota_limit(quotas, user, client_id, quota_key) else {
             return 0;
         };

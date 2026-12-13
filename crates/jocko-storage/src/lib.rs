@@ -13,11 +13,13 @@ pub use batch::{build_control_batch, encode_simple_batch, parse_batch_v2_header}
 pub use cleaner::{CleanupStats, disk_usage_percent};
 pub use commit_log::{
     AppendResult, EARLIEST_LOCAL_TIMESTAMP, EARLIEST_TIMESTAMP, IsolationLevel, LATEST_TIMESTAMP,
-    MAX_TIMESTAMP, PartitionLog, ReadResult, now_epoch_ms, partition_dir,
+    MAX_TIMESTAMP, PartitionLog, ReadResult, ReadSlicesResult, SingleSliceRead, now_epoch_ms,
+    partition_dir,
 };
 pub use config::{CleanupPolicy, CompressionConfig, LogConfig, TimestampTypeConfig};
 pub use error::{Result, StorageError};
 pub use producer_state::{AbortedTransaction, ActiveProducerInfo, EpochEntry};
+pub use segment::SegmentSlice;
 
 #[cfg(test)]
 mod tests {
@@ -637,5 +639,328 @@ mod tests {
         drop(log);
         let reopened = PartitionLog::open(tmp.path(), cfg).unwrap();
         assert_eq!(reopened.log_end_offset(), 2);
+    }
+
+    #[test]
+    fn producer_state_recovers_after_unsnapshotted_restart() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Append two idempotent batches under leader epochs 1 and 2, flush to create a snapshot.
+        let b0 = make_idempotent_batch(101, 1, 0, false, &[(b"k0", Some(b"v0"))], 1000);
+        let r0 = log.append_client_batches(&b0, 1, true).unwrap();
+        assert_eq!(r0.base_offset, 0);
+        log.flush().unwrap();
+
+        // Append two more batches (one normal idempotent, one transactional + aborted) WITHOUT
+        // calling flush(), then delete producer-state.json to simulate a full un-snapshotted crash.
+        let b1 = make_idempotent_batch(
+            101,
+            1,
+            1,
+            false,
+            &[(b"k1", Some(b"v1")), (b"k2", Some(b"v2"))],
+            1001,
+        );
+        let r1 = log.append_client_batches(&b1, 2, true).unwrap();
+        assert_eq!(r1.base_offset, 1);
+
+        let txn_b = make_idempotent_batch(202, 0, 0, true, &[(b"tk", Some(b"tv"))], 1002);
+        let r_txn = log.append_client_batches(&txn_b, 2, true).unwrap();
+        assert_eq!(r_txn.base_offset, 3);
+        let abort_off = log.append_control_batch(2, 202, 0, false, 7, true).unwrap();
+        assert_eq!(abort_off, 4);
+
+        // Also leave an un-snapshotted batch AFTER the last persisted snapshot.
+        let b2 = make_idempotent_batch(101, 1, 3, false, &[(b"k3", Some(b"v3"))], 1003);
+        let r2 = log.append_client_batches(&b2, 3, true).unwrap();
+        assert_eq!(r2.base_offset, 5);
+        drop(log);
+
+        // Case 1: Reopen with partial snapshot (snapshot at offset 5, tail at offset 5..6).
+        let reopened_partial = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        // Duplicate of un-snapshotted batch b2 must be deduplicated cleanly.
+        let dup_b2 = reopened_partial
+            .append_client_batches(&b2, 3, true)
+            .unwrap();
+        assert!(dup_b2.duplicate);
+        assert_eq!(dup_b2.base_offset, 5);
+        // Stale epoch must be fenced.
+        let stale = make_idempotent_batch(101, 0, 0, false, &[(b"s", Some(b"v"))], 1004);
+        assert!(matches!(
+            reopened_partial.append_client_batches(&stale, 3, true),
+            Err(StorageError::InvalidProducerEpoch { .. })
+        ));
+        // Leader epoch 3 must be recovered from log tail.
+        assert_eq!(reopened_partial.offset_for_leader_epoch(2), (2, 5));
+        assert_eq!(reopened_partial.offset_for_leader_epoch(3), (3, 6));
+        drop(reopened_partial);
+
+        // Case 2: Delete producer-state.json completely and reopen -> full header replay rebuilds
+        // producer sequences, epochs, aborted transactions, coordinator epoch, and leader epochs.
+        std::fs::remove_file(tmp.path().join("producer-state.json")).unwrap();
+        let reopened_full = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        let dup_b2 = reopened_full.append_client_batches(&b2, 3, true).unwrap();
+        assert!(dup_b2.duplicate);
+        assert_eq!(dup_b2.base_offset, 5);
+        let dup_b1 = reopened_full.append_client_batches(&b1, 3, true).unwrap();
+        assert!(dup_b1.duplicate);
+        assert_eq!(dup_b1.base_offset, 1);
+        assert_eq!(reopened_full.offset_for_leader_epoch(1), (1, 1));
+        assert_eq!(reopened_full.offset_for_leader_epoch(2), (2, 5));
+        assert_eq!(reopened_full.offset_for_leader_epoch(3), (3, 6));
+
+        let read_rc = reopened_full
+            .read(0, 1024 * 1024, IsolationLevel::ReadCommitted, false, true)
+            .unwrap();
+        assert_eq!(read_rc.aborted_transactions.len(), 1);
+        assert_eq!(read_rc.aborted_transactions[0].producer_id, 202);
+        assert_eq!(read_rc.aborted_transactions[0].first_offset, 3);
+        let p202 = reopened_full
+            .describe_producers()
+            .into_iter()
+            .find(|p| p.producer_id == 202)
+            .unwrap();
+        assert_eq!(p202.coordinator_epoch, 7);
+    }
+
+    #[test]
+    fn group_commit_vectored_append_preserves_idempotency_errors_and_rolls() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LogConfig {
+            segment_bytes: 220, // Force segment roll mid-group.
+            ..LogConfig::default()
+        };
+        let log = PartitionLog::open(tmp.path(), cfg).unwrap();
+
+        let mut b0 =
+            make_idempotent_batch(55, 0, 0, false, &[(b"k0", Some(b"val-0"))], 1000).to_vec();
+        let mut b1 =
+            make_idempotent_batch(55, 0, 1, false, &[(b"k1", Some(b"val-1"))], 1001).to_vec();
+        let mut b1_dup =
+            make_idempotent_batch(55, 0, 1, false, &[(b"k1", Some(b"val-1"))], 1001).to_vec();
+        let mut b_corrupt =
+            make_idempotent_batch(55, 0, 2, false, &[(b"kc", Some(b"bad"))], 1002).to_vec();
+        *b_corrupt.last_mut().unwrap() ^= 0xFF;
+        let mut b_gap =
+            make_idempotent_batch(55, 0, 9, false, &[(b"kg", Some(b"gap"))], 1003).to_vec();
+        let mut b2 =
+            make_idempotent_batch(55, 0, 2, false, &[(b"k2", Some(b"val-2"))], 1004).to_vec();
+        let mut b3 =
+            make_idempotent_batch(55, 0, 3, false, &[(b"k3", Some(b"val-3"))], 1005).to_vec();
+        let mut b4 =
+            make_idempotent_batch(55, 0, 4, false, &[(b"k4", Some(b"val-4"))], 1006).to_vec();
+
+        let mut items: Vec<&mut [u8]> = vec![
+            &mut b0,
+            &mut b1,
+            &mut b1_dup,
+            &mut b_corrupt,
+            &mut b_gap,
+            &mut b2,
+            &mut b3,
+            &mut b4,
+        ];
+        let mut results = Vec::new();
+        log.append_client_batches_group_mut(&mut items, 1, true, &mut results);
+        assert_eq!(results.len(), 8);
+
+        let r0 = results[0].as_ref().unwrap();
+        assert_eq!((r0.base_offset, r0.duplicate), (0, false));
+        let r1 = results[1].as_ref().unwrap();
+        assert_eq!((r1.base_offset, r1.duplicate), (1, false));
+        let r1d = results[2].as_ref().unwrap();
+        assert_eq!((r1d.base_offset, r1d.duplicate), (1, true));
+        assert!(matches!(results[3], Err(StorageError::CorruptMessage(_))));
+        assert!(matches!(
+            results[4],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 2,
+                actual: 9
+            })
+        ));
+        let r2 = results[5].as_ref().unwrap();
+        assert_eq!((r2.base_offset, r2.duplicate), (2, false));
+        let r3 = results[6].as_ref().unwrap();
+        assert_eq!((r3.base_offset, r3.duplicate), (3, false));
+        let r4 = results[7].as_ref().unwrap();
+        assert_eq!((r4.base_offset, r4.duplicate), (4, false));
+
+        assert!(log.segment_count() >= 2, "expected segment roll mid-group");
+        assert_eq!(log.log_end_offset(), 5);
+        assert_eq!(log.high_watermark(), 5);
+
+        let read = log
+            .read(0, 1024 * 1024, IsolationLevel::ReadUncommitted, false, true)
+            .unwrap();
+        let mut cur = read.records;
+        let decoded = RecordBatchDecoder::decode_all(&mut cur).unwrap();
+        let values: Vec<&[u8]> = decoded
+            .iter()
+            .flat_map(|b| b.records.iter().filter_map(|r| r.value.as_deref()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                b"val-0".as_slice(),
+                b"val-1".as_slice(),
+                b"val-2".as_slice(),
+                b"val-3".as_slice(),
+                b"val-4".as_slice(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unclean_reopen_rebuilds_partial_buffered_indexes() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LogConfig {
+            index_interval_bytes: 1,
+            ..LogConfig::default()
+        };
+        let log = PartitionLog::open(tmp.path(), cfg.clone()).unwrap();
+        for i in 0..10i64 {
+            let b = encode_simple_batch(
+                &[(Some(format!("k{i}").as_bytes()), Some(b"payload"))],
+                1000 + i * 10,
+                Compression::None,
+            )
+            .unwrap();
+            log.append_client_batches(&b, 1, true).unwrap();
+        }
+        drop(log);
+
+        // Simulate SIGKILL leaving non-empty but truncated .index/.timeindex files behind .log.
+        let idx_path = tmp.path().join("00000000000000000000.index");
+        let tidx_path = tmp.path().join("00000000000000000000.timeindex");
+        let full_idx_len = std::fs::metadata(&idx_path).unwrap().len();
+        let full_tidx_len = std::fs::metadata(&tidx_path).unwrap().len();
+        assert_eq!(full_idx_len, 10 * index::OFFSET_INDEX_ENTRY_SIZE as u64);
+        assert_eq!(full_tidx_len, 10 * index::TIME_INDEX_ENTRY_SIZE as u64);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&idx_path)
+            .unwrap()
+            .set_len(index::OFFSET_INDEX_ENTRY_SIZE as u64)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tidx_path)
+            .unwrap()
+            .set_len(index::TIME_INDEX_ENTRY_SIZE as u64)
+            .unwrap();
+
+        let reopened = PartitionLog::open(tmp.path(), cfg).unwrap();
+        assert_eq!(reopened.log_end_offset(), 10);
+        assert_eq!(
+            std::fs::metadata(&idx_path).unwrap().len(),
+            full_idx_len,
+            "offset index must be rebuilt to cover all valid batches"
+        );
+        assert_eq!(
+            std::fs::metadata(&tidx_path).unwrap().len(),
+            full_tidx_len,
+            "time index must be rebuilt to cover all valid batches"
+        );
+        let (off, ts, _) = reopened
+            .list_offsets(1050, IsolationLevel::ReadUncommitted)
+            .unwrap();
+        assert_eq!((off, ts), (5, 1050));
+    }
+
+    #[test]
+    fn group_commit_no_sequence_does_not_bypass_idempotent_validation() {
+        use kafka_protocol::records::NO_SEQUENCE;
+
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Seed existing idempotent producer P=77 epoch=0 with sequences 0 and 1.
+        let b0 = make_idempotent_batch(77, 0, 0, false, &[(b"k0", Some(b"v0"))], 1000);
+        let b1 = make_idempotent_batch(77, 0, 1, false, &[(b"k1", Some(b"v1"))], 1001);
+        assert_eq!(
+            log.append_client_batches(&b0, 1, true).unwrap().base_offset,
+            0
+        );
+        assert_eq!(
+            log.append_client_batches(&b1, 1, true).unwrap().base_offset,
+            1
+        );
+
+        // Case 1: pipelined [NO_SEQUENCE, seq=0] while seq=0 is still in the 5-batch dedup window.
+        // The second batch must be detected as a duplicate of offset 0, never appended as fresh.
+        let mut no_seq_1 =
+            make_idempotent_batch(77, 0, NO_SEQUENCE, false, &[(b"kn1", Some(b"vn1"))], 1002)
+                .to_vec();
+        assert_eq!(
+            parse_batch_v2_header(&no_seq_1, true)
+                .unwrap()
+                .base_sequence,
+            NO_SEQUENCE
+        );
+        let mut dup_seq_0 =
+            make_idempotent_batch(77, 0, 0, false, &[(b"k0", Some(b"v0"))], 1003).to_vec();
+        let mut items: Vec<&mut [u8]> = vec![&mut no_seq_1, &mut dup_seq_0];
+        let mut results = Vec::new();
+        log.append_client_batches_group_mut(&mut items, 1, true, &mut results);
+        assert_eq!(results.len(), 2);
+        let r_noseq = results[0].as_ref().unwrap();
+        assert_eq!((r_noseq.base_offset, r_noseq.duplicate), (2, false));
+        let r_dup = results[1].as_ref().unwrap();
+        assert_eq!(
+            (r_dup.base_offset, r_dup.duplicate),
+            (0, true),
+            "seq=0 after NO_SEQUENCE must hit duplicate detection"
+        );
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Advance sequences 2..=5 so seq=0 falls out of the 5-batch dedup window.
+        for seq in 2..=5 {
+            let b =
+                make_idempotent_batch(77, 0, seq, false, &[(b"k", Some(b"v"))], 1010 + seq as i64);
+            log.append_client_batches(&b, 1, true).unwrap();
+        }
+        assert_eq!(log.log_end_offset(), 7);
+
+        // Case 2: pipelined [NO_SEQUENCE, seq=0] outside the 5-batch window must fail with
+        // OutOfOrderSequenceNumber instead of bypassing validate_append.
+        let mut no_seq_2 =
+            make_idempotent_batch(77, 0, NO_SEQUENCE, false, &[(b"kn2", Some(b"vn2"))], 1020)
+                .to_vec();
+        let mut ooo_seq_0 =
+            make_idempotent_batch(77, 0, 0, false, &[(b"ko", Some(b"vo"))], 1021).to_vec();
+        let mut items2: Vec<&mut [u8]> = vec![&mut no_seq_2, &mut ooo_seq_0];
+        let mut results2 = Vec::new();
+        log.append_client_batches_group_mut(&mut items2, 1, true, &mut results2);
+        assert_eq!(results2.len(), 2);
+        let r_noseq2 = results2[0].as_ref().unwrap();
+        assert_eq!((r_noseq2.base_offset, r_noseq2.duplicate), (7, false));
+        assert!(matches!(
+            results2[1],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 6,
+                actual: 0
+            })
+        ));
+        assert_eq!(log.log_end_offset(), 8);
+    }
+
+    #[test]
+    fn force_roll_segment_flushes_closing_indexes() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 4, 1000);
+        log.force_roll_segment().unwrap();
+
+        // Closing segment's buffered .index and .timeindex must be flushed before drop/flush().
+        let idx_len = std::fs::metadata(segment_index_path(tmp.path(), 0))
+            .unwrap()
+            .len();
+        let tidx_len = std::fs::metadata(tmp.path().join("00000000000000000000.timeindex"))
+            .unwrap()
+            .len();
+        assert_eq!(idx_len, 4 * index::OFFSET_INDEX_ENTRY_SIZE as u64);
+        assert_eq!(tidx_len, 4 * index::TIME_INDEX_ENTRY_SIZE as u64);
     }
 }

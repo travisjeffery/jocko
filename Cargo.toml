@@ -61,3 +61,7 @@ jocko-broker = { path = "crates/jocko-broker" }
 # Compatibility test clients
 rskafka = "0.6.0"
 rdkafka = { version = "0.40.0", features = ["tokio", "cmake-build", "ssl", "sasl", "zstd"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

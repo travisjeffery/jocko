@@ -108,6 +108,30 @@ impl CompressionConfig {
             Self::Zstd => Some(Compression::Zstd),
         }
     }
+
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Producer => 0,
+            Self::Uncompressed => 1,
+            Self::Gzip => 2,
+            Self::Snappy => 3,
+            Self::Lz4 => 4,
+            Self::Zstd => 5,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Uncompressed,
+            2 => Self::Gzip,
+            3 => Self::Snappy,
+            4 => Self::Lz4,
+            5 => Self::Zstd,
+            _ => Self::Producer,
+        }
+    }
 }
 
 /// Timestamp semantics for records appended to the topic (`CreateTime` or `LogAppendTime`).

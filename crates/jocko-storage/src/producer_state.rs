@@ -76,22 +76,45 @@ pub struct ProducerStateStore {
     pub producers: BTreeMap<i64, ProducerEntry>,
     pub aborted_transactions: Vec<AbortedTransaction>,
     pub leader_epochs: Vec<EpochEntry>,
+    /// Exclusive log offset through which this snapshot covers the commit log.
+    /// `None` indicates either no snapshot file or a legacy snapshot written before offset tracking.
+    #[serde(default)]
+    pub snapshot_offset: Option<i64>,
+    #[serde(skip)]
+    active_txn_count: usize,
 }
 
 impl ProducerStateStore {
-    pub fn load(dir: &Path) -> Result<Self> {
+    /// Load `producer-state.json` if present, returning `(store, loaded_from_disk)`.
+    pub fn load_with_presence(dir: &Path) -> Result<(Self, bool)> {
         let path = dir.join("producer-state.json");
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok((Self::default(), false));
         }
         let data = fs::read(&path)?;
-        match serde_json::from_slice(&data) {
-            Ok(store) => Ok(store),
+        match serde_json::from_slice::<Self>(&data) {
+            Ok(mut store) => {
+                store.active_txn_count = store
+                    .producers
+                    .values()
+                    .filter(|p| p.current_txn_start_offset.is_some())
+                    .count();
+                Ok((store, true))
+            }
             Err(e) => {
                 tracing::warn!("corrupt producer-state.json at {:?}: {e}; rebuilding", path);
-                Ok(Self::default())
+                Ok((Self::default(), false))
             }
         }
+    }
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        Ok(Self::load_with_presence(dir)?.0)
+    }
+
+    pub fn persist_at(&mut self, dir: &Path, snapshot_offset: i64) -> Result<()> {
+        self.snapshot_offset = Some(snapshot_offset);
+        self.persist(dir)
     }
 
     pub fn persist(&self, dir: &Path) -> Result<()> {
@@ -162,25 +185,26 @@ impl ProducerStateStore {
             return Ok(());
         }
 
-        // Same epoch: check 5-batch duplicate window first.
-        for prev in &entry.recent_batches {
-            if prev.base_sequence == base_sequence && prev.last_sequence == last_sequence {
-                return Err(StorageError::DuplicateSequenceNumber {
-                    base_offset: prev.base_offset,
-                    last_offset: prev.last_offset,
-                    timestamp: prev.timestamp,
-                });
-            }
-        }
-
+        // Same epoch: fast-path check for the next expected in-order sequence first,
+        // avoiding a 5-entry scan on the common non-duplicate path.
         if let Some(last) = entry.recent_batches.back() {
             let expected = Self::next_sequence(last.last_sequence);
-            if base_sequence != expected {
-                return Err(StorageError::OutOfOrderSequenceNumber {
-                    expected,
-                    actual: base_sequence,
-                });
+            if base_sequence == expected {
+                return Ok(());
             }
+            for prev in &entry.recent_batches {
+                if prev.base_sequence == base_sequence && prev.last_sequence == last_sequence {
+                    return Err(StorageError::DuplicateSequenceNumber {
+                        base_offset: prev.base_offset,
+                        last_offset: prev.last_offset,
+                        timestamp: prev.timestamp,
+                    });
+                }
+            }
+            return Err(StorageError::OutOfOrderSequenceNumber {
+                expected,
+                actual: base_sequence,
+            });
         }
 
         Ok(())
@@ -217,12 +241,15 @@ impl ProducerStateStore {
         if producer_epoch > entry.producer_epoch {
             entry.producer_epoch = producer_epoch;
             entry.recent_batches.clear();
-            entry.current_txn_start_offset = None;
+            if entry.current_txn_start_offset.take().is_some() {
+                self.active_txn_count = self.active_txn_count.saturating_sub(1);
+            }
         }
         entry.last_timestamp = timestamp;
 
         if is_transactional && entry.current_txn_start_offset.is_none() {
             entry.current_txn_start_offset = Some(base_offset);
+            self.active_txn_count += 1;
         }
 
         if base_sequence != NO_SEQUENCE {
@@ -267,19 +294,24 @@ impl ProducerStateStore {
         entry.coordinator_epoch = coordinator_epoch;
         entry.last_timestamp = timestamp;
 
-        if let Some(first_offset) = entry.current_txn_start_offset.take()
-            && !is_commit
-        {
-            self.aborted_transactions.push(AbortedTransaction {
-                producer_id,
-                first_offset,
-                last_offset: marker_offset,
-            });
+        if let Some(first_offset) = entry.current_txn_start_offset.take() {
+            self.active_txn_count = self.active_txn_count.saturating_sub(1);
+            if !is_commit {
+                self.aborted_transactions.push(AbortedTransaction {
+                    producer_id,
+                    first_offset,
+                    last_offset: marker_offset,
+                });
+            }
         }
     }
 
     /// Earliest offset of any ongoing (uncommitted) transaction, if any.
+    #[inline]
     pub fn first_unstable_offset(&self) -> Option<i64> {
+        if self.active_txn_count == 0 {
+            return None;
+        }
         self.producers
             .values()
             .filter_map(|p| p.current_txn_start_offset)
@@ -365,6 +397,7 @@ impl ProducerStateStore {
                 && start >= target_offset
             {
                 entry.current_txn_start_offset = None;
+                self.active_txn_count = self.active_txn_count.saturating_sub(1);
             }
         }
     }

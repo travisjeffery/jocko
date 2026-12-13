@@ -29,10 +29,11 @@ use kafka_protocol::messages::write_txn_markers_request::{
 };
 use kafka_protocol::messages::{TopicName, WriteTxnMarkersRequest};
 use kafka_protocol::protocol::StrBytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::{Duration, sleep};
@@ -58,6 +59,8 @@ pub struct BrokerState {
     pub advertised_port: i32,
     pub raft: RaftController,
     pub logs: DashMap<(String, i32), PartitionLog>,
+    log_lookup: RwLock<HashMap<String, Vec<Option<PartitionLog>>>>,
+    log_lookup_epoch: AtomicU64,
     pub groups: GroupCoordinator,
     pub kip848: Kip848Coordinator,
     pub txns: TransactionCoordinator,
@@ -77,8 +80,68 @@ pub struct BrokerState {
 }
 
 impl BrokerState {
+    fn register_log(&self, topic: String, partition: i32, log: PartitionLog) -> PartitionLog {
+        let mut lookup = self.log_lookup.write();
+        let key = (topic, partition);
+        if let Some(existing) = self.logs.get(&key).map(|entry| entry.clone()) {
+            if partition >= 0 {
+                let idx = partition as usize;
+                let slots = lookup.entry(key.0).or_default();
+                if slots.len() <= idx {
+                    slots.resize(idx + 1, None);
+                }
+                slots[idx] = Some(existing.clone());
+            }
+            return existing;
+        }
+        if partition >= 0 {
+            let idx = partition as usize;
+            let slots = lookup.entry(key.0.clone()).or_default();
+            if slots.len() <= idx {
+                slots.resize(idx + 1, None);
+            }
+            slots[idx] = Some(log.clone());
+        }
+        self.logs.insert(key, log.clone());
+        self.log_lookup_epoch.fetch_add(1, Ordering::Release);
+        log
+    }
+
+    fn unregister_log(&self, key: &(String, i32)) -> Option<PartitionLog> {
+        let mut lookup = self.log_lookup.write();
+        if key.1 >= 0 {
+            let idx = key.1 as usize;
+            if let Some(slots) = lookup.get_mut(&key.0) {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = None;
+                }
+                if slots.iter().all(Option::is_none) {
+                    lookup.remove(&key.0);
+                }
+            }
+        }
+        let removed = self.logs.remove(key).map(|(_, log)| log);
+        self.log_lookup_epoch.fetch_add(1, Ordering::Release);
+        removed
+    }
+
+    /// Monotonic epoch incremented after every partition log registration or removal.
+    /// Callers caching `PartitionLog` handles must load this epoch BEFORE calling `open_or_get_log`.
+    #[inline]
+    pub fn log_lookup_epoch(&self) -> u64 {
+        self.log_lookup_epoch.load(Ordering::Acquire)
+    }
+
     /// Open or fetch the local `PartitionLog` for `(topic, partition)`.
     pub fn open_or_get_log(&self, topic: &str, partition: i32) -> Result<PartitionLog> {
+        if partition >= 0 {
+            let lookup = self.log_lookup.read();
+            if let Some(slots) = lookup.get(topic)
+                && let Some(Some(existing)) = slots.get(partition as usize)
+            {
+                return Ok(existing.clone());
+            }
+        }
         let key = (topic.to_string(), partition);
         if let Some(existing) = self.logs.get(&key) {
             return Ok(existing.clone());
@@ -86,8 +149,7 @@ impl BrokerState {
         let log_cfg = self.effective_log_config(topic);
         let dir = partition_dir(&self.config.data_dir, topic, partition);
         let log = PartitionLog::open(dir, log_cfg)?;
-        self.logs.insert(key, log.clone());
-        Ok(log)
+        Ok(self.register_log(key.0, key.1, log))
     }
 
     pub fn effective_log_config(&self, topic: &str) -> LogConfig {
@@ -129,13 +191,15 @@ impl BrokerState {
                 let key = (topic_name.clone(), pid);
                 desired_local.insert(key.clone());
 
-                if let Some(existing) = self.logs.get(&key) {
+                let existing = self.logs.get(&key).map(|entry| entry.clone());
+                if let Some(existing) = existing {
                     existing.update_config(log_cfg.clone());
                 } else {
                     let dir = partition_dir(&self.config.data_dir, topic_name, pid);
                     match PartitionLog::open(dir, log_cfg.clone()) {
                         Ok(log) => {
-                            self.logs.insert(key.clone(), log);
+                            let registered = self.register_log(topic_name.clone(), pid, log);
+                            registered.update_config(log_cfg.clone());
                         }
                         Err(e) => {
                             tracing::error!(
@@ -179,7 +243,7 @@ impl BrokerState {
             .map(|entry| entry.key().clone())
             .collect();
         for key in to_remove {
-            if let Some((_, log)) = self.logs.remove(&key) {
+            if let Some(log) = self.unregister_log(&key) {
                 let _ = log.delete();
             }
             self.replica_progress.remove(&key);
@@ -742,6 +806,7 @@ impl BrokerState {
         lookup
     }
 
+    #[inline]
     pub fn authorize(
         &self,
         principal: &Principal,
@@ -1062,8 +1127,13 @@ impl BrokerState {
         None
     }
 
-    pub fn metadata_snapshot(&self) -> ClusterMetadata {
-        self.raft.metadata()
+    pub fn metadata_snapshot(&self) -> Arc<ClusterMetadata> {
+        self.raft.metadata_arc()
+    }
+
+    #[inline]
+    pub fn metadata_epoch(&self) -> u64 {
+        self.raft.metadata_epoch()
     }
 }
 
@@ -1161,6 +1231,8 @@ impl Broker {
             advertised_port,
             raft,
             logs: DashMap::new(),
+            log_lookup: RwLock::new(HashMap::new()),
+            log_lookup_epoch: AtomicU64::new(1),
             groups,
             kip848,
             txns,
@@ -1622,4 +1694,98 @@ fn parse_advertised_addr(advertised: Option<&str>, bound: SocketAddr) -> (String
         bound.ip().to_string()
     };
     (host, bound.port() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jocko_storage::encode_simple_batch;
+    use kafka_protocol::records::Compression;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn log_lookup_and_logs_stay_consistent_under_concurrent_register_and_unregister() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = BrokerConfig {
+            broker_addr: "127.0.0.1:0".to_string(),
+            raft_addr: "127.0.0.1:0".to_string(),
+            metrics_addr: None,
+            data_dir: tmp.path().to_path_buf(),
+            ..BrokerConfig::default()
+        };
+        let broker = Broker::start(cfg).await.unwrap();
+        let state = Arc::clone(&broker.state);
+
+        // Hammer concurrent open_or_get_log and unregister_log across multiple threads.
+        let threads: Vec<_> = (0..4)
+            .map(|tid| {
+                let st = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    for iter in 0..200 {
+                        let part = (iter + tid) % 4;
+                        let topic = "race-topic";
+                        if tid % 2 == 0 {
+                            let _ = st.open_or_get_log(topic, part);
+                        } else {
+                            let key = (topic.to_string(), part);
+                            let _ = st.unregister_log(&key);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+
+        // Assert log_lookup and logs never diverge.
+        {
+            let lookup = state.log_lookup.read();
+            for part in 0..4 {
+                let key = ("race-topic".to_string(), part);
+                let in_logs = state.logs.contains_key(&key);
+                let in_lookup = lookup
+                    .get("race-topic")
+                    .and_then(|slots| slots.get(part as usize))
+                    .and_then(Option::as_ref)
+                    .is_some();
+                assert_eq!(
+                    in_lookup, in_logs,
+                    "log_lookup and logs diverged for partition {part}"
+                );
+            }
+        }
+
+        // Delete an existing log, recreate the same topic/partition, and confirm open_or_get_log
+        // returns a fresh log rather than a stale deleted handle.
+        let epoch_before = state.log_lookup_epoch();
+        let log = state.open_or_get_log("recreate-topic", 0).unwrap();
+        let batch =
+            encode_simple_batch(&[(Some(b"k"), Some(b"v"))], 1000, Compression::None).unwrap();
+        log.append_client_batches(&batch, 1, true).unwrap();
+        assert_eq!(log.log_end_offset(), 1);
+
+        let key = ("recreate-topic".to_string(), 0);
+        let removed = state
+            .unregister_log(&key)
+            .expect("log should be registered");
+        assert!(state.log_lookup_epoch() > epoch_before);
+        removed.delete().unwrap();
+
+        assert!(
+            state
+                .log_lookup
+                .read()
+                .get("recreate-topic")
+                .and_then(|slots| slots.first())
+                .and_then(Option::as_ref)
+                .is_none()
+        );
+        assert!(!state.logs.contains_key(&key));
+
+        let fresh = state.open_or_get_log("recreate-topic", 0).unwrap();
+        assert_eq!(fresh.log_end_offset(), 0);
+
+        broker.shutdown().await.unwrap();
+    }
 }

@@ -1,7 +1,11 @@
 use crate::error::Result;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+/// Buffer capacity for sparse index appends (reduces per-batch 8B/12B write syscalls;
+/// flushed explicitly on `flush()`, `rewrite()`, and automatically on `Drop`).
+const INDEX_WRITE_BUF_BYTES: usize = 8 * 1024;
 
 /// Kafka-compatible sparse offset index (`.index`).
 ///
@@ -30,7 +34,7 @@ pub struct OffsetIndex {
     path: PathBuf,
     base_offset: i64,
     entries: Vec<OffsetIndexEntry>,
-    file: File,
+    file: BufWriter<File>,
 }
 
 impl OffsetIndex {
@@ -65,7 +69,7 @@ impl OffsetIndex {
             path,
             base_offset,
             entries,
-            file,
+            file: BufWriter::with_capacity(INDEX_WRITE_BUF_BYTES, file),
         })
     }
 
@@ -117,19 +121,22 @@ impl OffsetIndex {
     }
 
     fn rewrite(&mut self) -> Result<()> {
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
+        self.file.flush()?;
+        let inner = self.file.get_mut();
+        inner.set_len(0)?;
+        inner.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::with_capacity(self.entries.len() * OFFSET_INDEX_ENTRY_SIZE);
         for e in &self.entries {
             buf.extend_from_slice(&e.relative_offset.to_be_bytes());
             buf.extend_from_slice(&e.position.to_be_bytes());
         }
-        self.file.write_all(&buf)?;
+        inner.write_all(&buf)?;
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        self.file.sync_data()?;
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
         Ok(())
     }
 
@@ -151,7 +158,7 @@ pub struct TimeIndex {
     path: PathBuf,
     base_offset: i64,
     entries: Vec<TimeIndexEntry>,
-    file: File,
+    file: BufWriter<File>,
 }
 
 impl TimeIndex {
@@ -188,7 +195,7 @@ impl TimeIndex {
             path,
             base_offset,
             entries,
-            file,
+            file: BufWriter::with_capacity(INDEX_WRITE_BUF_BYTES, file),
         })
     }
 
@@ -246,19 +253,22 @@ impl TimeIndex {
     }
 
     fn rewrite(&mut self) -> Result<()> {
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
+        self.file.flush()?;
+        let inner = self.file.get_mut();
+        inner.set_len(0)?;
+        inner.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::with_capacity(self.entries.len() * TIME_INDEX_ENTRY_SIZE);
         for e in &self.entries {
             buf.extend_from_slice(&e.timestamp.to_be_bytes());
             buf.extend_from_slice(&e.relative_offset.to_be_bytes());
         }
-        self.file.write_all(&buf)?;
+        inner.write_all(&buf)?;
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        self.file.sync_data()?;
+        self.file.flush()?;
+        self.file.get_ref().sync_data()?;
         Ok(())
     }
 

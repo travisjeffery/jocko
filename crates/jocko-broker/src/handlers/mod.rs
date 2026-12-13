@@ -5,9 +5,12 @@ pub mod security;
 pub mod transactions;
 
 use crate::broker::BrokerState;
+use crate::metrics::ConnectionMetrics;
 use crate::protocol_versions::{advertised_api_versions, is_supported};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
+use jocko_raft::ClusterMetadata;
 use jocko_security::{Principal, SaslMechanism, SaslServerSession, SaslStepOutput};
+use jocko_storage::PartitionLog;
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::{
     AddOffsetsToTxnRequest, AddPartitionsToTxnRequest, AlterClientQuotasRequest,
@@ -23,7 +26,7 @@ use kafka_protocol::messages::{
     IncrementalAlterConfigsRequest, InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest,
     ListGroupsRequest, ListOffsetsRequest, ListPartitionReassignmentsRequest,
     ListTransactionsRequest, MetadataRequest, OffsetCommitRequest, OffsetDeleteRequest,
-    OffsetFetchRequest, OffsetForLeaderEpochRequest, ProduceRequest, RequestHeader, ResponseHeader,
+    OffsetFetchRequest, OffsetForLeaderEpochRequest, RequestHeader, ResponseHeader,
     SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
     SyncGroupRequest, TxnOffsetCommitRequest, WriteTxnMarkersRequest,
 };
@@ -34,31 +37,132 @@ use std::time::Instant;
 /// Per-request metadata derived from connection state and `RequestHeader`.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
-    pub client_id: String,
-    pub client_host: String,
-    pub principal: Principal,
+    pub client_id: StrBytes,
+    pub client_host: StrBytes,
+    pub principal: Arc<Principal>,
     pub api_version: i16,
     pub correlation_id: i32,
 }
 
-/// Mutable per-connection security & SASL state.
+const MAX_CACHED_CONN_LOGS: usize = 16;
+
+/// Lock-free epoch-validated per-connection partition log cache.
+pub struct ConnectionLogCache {
+    epoch: u64,
+    entries: Vec<(String, i32, PartitionLog)>,
+}
+
+impl Default for ConnectionLogCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConnectionLogCache {
+    pub fn new() -> Self {
+        Self {
+            epoch: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn get_or_open(
+        &mut self,
+        broker: &BrokerState,
+        topic: &str,
+        partition: i32,
+    ) -> anyhow::Result<&PartitionLog> {
+        let cur_epoch = broker.log_lookup_epoch();
+        if self.epoch != cur_epoch {
+            self.entries.clear();
+            self.epoch = cur_epoch;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(t, p, _)| *p == partition && t == topic)
+        {
+            return Ok(&self.entries[pos].2);
+        }
+        // Load epoch BEFORE opening so any concurrent registration/removal invalidates cleanly.
+        let snap_epoch = broker.log_lookup_epoch();
+        let log = broker.open_or_get_log(topic, partition)?;
+        if snap_epoch != self.epoch {
+            self.entries.clear();
+            self.epoch = snap_epoch;
+        }
+        if self.entries.len() >= MAX_CACHED_CONN_LOGS {
+            self.entries.remove(0);
+        }
+        self.entries.push((topic.to_string(), partition, log));
+        Ok(&self.entries[self.entries.len() - 1].2)
+    }
+}
+
+/// Mutable per-connection security, SASL, and lock-free lookup cache state.
 pub struct ConnectionState {
-    pub client_host: String,
-    pub principal: Principal,
+    pub client_host: StrBytes,
+    pub principal: Arc<Principal>,
     pub authenticated: bool,
     pub sasl_session: Option<SaslServerSession>,
     /// True after `SaslHandshake` v0 (bare SASL frames instead of `SaslAuthenticate` RPCs).
     pub sasl_bare_mode: bool,
+    pub cached_meta: Option<(u64, Arc<ClusterMetadata>)>,
+    pub cached_logs: ConnectionLogCache,
+}
+
+impl ConnectionState {
+    pub fn new(client_host: StrBytes, principal: Arc<Principal>, authenticated: bool) -> Self {
+        Self {
+            client_host,
+            principal,
+            authenticated,
+            sasl_session: None,
+            sasl_bare_mode: false,
+            cached_meta: None,
+            cached_logs: ConnectionLogCache::new(),
+        }
+    }
+
+    /// Refresh `self.cached_meta` only when the cluster metadata epoch has advanced.
+    #[inline]
+    pub fn ensure_metadata(&mut self, broker: &BrokerState) {
+        let cur_epoch = broker.metadata_epoch();
+        if let Some((epoch, _)) = self.cached_meta
+            && epoch == cur_epoch
+        {
+            return;
+        }
+        let snap = broker.metadata_snapshot();
+        self.cached_meta = Some((cur_epoch, snap));
+    }
 }
 
 /// Outcome of dispatching a single framed Kafka wire request.
 pub enum DispatchResult {
-    /// Send this encoded response payload (without the 4-byte length prefix).
+    /// Send this framed response payload (already prefixed with the 4-byte Kafka length).
     Reply(Bytes),
+    /// Framed response has already been appended directly to the connection's `pending_out` buffer.
+    ReplyInPendingOut,
+    /// Send a framed `FetchResponse` plan (already length-prefixed; eligible for zero-copy `sendfile`).
+    FetchPlan(messaging::FetchWirePlan),
+    /// Send a stack-allocated single-slice `FetchResponse` plan (zero heap allocation, `sendfile`).
+    FetchFast(messaging::SingleFetchWirePlan),
     /// Produce with `acks == 0` expects NO response on the wire.
     NoReply,
-    /// Protocol or authentication error requiring the server to close the connection.
+    /// Protocol or authentication error requiring the server to close the connection
+    /// (already prefixed with the 4-byte Kafka length).
     CloseWithReply(Bytes),
+}
+
+fn frame_bytes(payload: &[u8]) -> anyhow::Result<Bytes> {
+    let len =
+        i32::try_from(payload.len()).map_err(|_| anyhow::anyhow!("response exceeds i32::MAX"))?;
+    let mut out = BytesMut::with_capacity(4 + payload.len());
+    out.put_i32(len);
+    out.put_slice(payload);
+    Ok(out.freeze())
 }
 
 fn encode_response<Resp: Encodable + HeaderVersion>(
@@ -67,7 +171,6 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
     correlation_id: i32,
     resp: &Resp,
 ) -> anyhow::Result<Bytes> {
-    let mut out = BytesMut::new();
     // Apache Kafka rule: ApiVersions ALWAYS uses ResponseHeader v0 regardless of request version.
     let header_version = if api_key == ApiKey::ApiVersions {
         0
@@ -75,16 +178,77 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
         Resp::header_version(api_version)
     };
     let hdr = ResponseHeader::default().with_correlation_id(correlation_id);
+    let payload_len = hdr.compute_size(header_version)? + resp.compute_size(api_version)?;
+    let frame_len =
+        i32::try_from(payload_len).map_err(|_| anyhow::anyhow!("response exceeds i32::MAX"))?;
+    let mut out = BytesMut::with_capacity(4 + payload_len);
+    out.put_i32(frame_len);
     hdr.encode(&mut out, header_version)?;
     resp.encode(&mut out, api_version)?;
+    debug_assert_eq!(out.len(), 4 + payload_len);
     Ok(out.freeze())
+}
+
+/// Dispatch a burst of pipelined `Produce` frames already buffered on a connection, using
+/// single-lock vectored `writev` group commit for consecutive frames targeting the same
+/// single-ISR partition and falling back cleanly to `dispatch_request` for any remaining frames.
+pub async fn dispatch_produce_group(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    conn_metrics: &mut ConnectionMetrics,
+    pending_out: &mut BytesMut,
+    fetch_hdr_buf: &mut [u8; 256],
+    frames: &mut [BytesMut],
+    group_results: &mut Vec<jocko_storage::Result<jocko_storage::AppendResult>>,
+) -> anyhow::Result<Option<Bytes>> {
+    let mut idx = 0usize;
+    while idx < frames.len() {
+        if frames.len() - idx >= 2 {
+            let started = Instant::now();
+            if let Some((handled, records, bytes)) = messaging::try_handle_produce_group_mut(
+                broker,
+                conn,
+                &mut frames[idx..],
+                pending_out,
+                group_results,
+            )? {
+                let avg_secs = started.elapsed().as_secs_f64() / handled as f64;
+                conn_metrics.record_produce_batch(handled, avg_secs, records, bytes, started);
+                idx += handled;
+                continue;
+            }
+        }
+        let payload = std::mem::take(&mut frames[idx]);
+        match dispatch_request(
+            broker,
+            conn,
+            conn_metrics,
+            pending_out,
+            fetch_hdr_buf,
+            payload,
+        )
+        .await?
+        {
+            DispatchResult::Reply(reply) => pending_out.extend_from_slice(&reply),
+            DispatchResult::ReplyInPendingOut | DispatchResult::NoReply => {}
+            DispatchResult::CloseWithReply(reply) => return Ok(Some(reply)),
+            DispatchResult::FetchPlan(_) | DispatchResult::FetchFast(_) => {
+                anyhow::bail!("unexpected Fetch result inside Produce group dispatch");
+            }
+        }
+        idx += 1;
+    }
+    Ok(None)
 }
 
 /// Decode and dispatch a single framed Kafka request payload.
 pub async fn dispatch_request(
     broker: &Arc<BrokerState>,
     conn: &mut ConnectionState,
-    raw_frame: Bytes,
+    conn_metrics: &mut ConnectionMetrics,
+    pending_out: &mut BytesMut,
+    fetch_hdr_buf: &mut [u8; 256],
+    mut raw_frame: BytesMut,
 ) -> anyhow::Result<DispatchResult> {
     // Handle SASL v0 bare framing (after SaslHandshake v0).
     if conn.sasl_bare_mode {
@@ -118,22 +282,6 @@ pub async fn dispatch_request(
         anyhow::bail!("unsupported {:?} version {api_version}", api_key);
     }
 
-    let req_header_ver = api_key.request_header_version(api_version);
-    let mut cursor = raw_frame;
-    let header = RequestHeader::decode(&mut cursor, req_header_ver)?;
-
-    let ctx = RequestContext {
-        client_id: header
-            .client_id
-            .as_ref()
-            .map(|s| s.as_str().to_string())
-            .unwrap_or_default(),
-        client_host: conn.client_host.clone(),
-        principal: conn.principal.clone(),
-        api_version,
-        correlation_id: header.correlation_id,
-    };
-
     // Enforce SASL authentication before any non-handshake RPC on SASL_* listeners.
     if broker.config.security_protocol.requires_sasl()
         && !conn.authenticated
@@ -148,8 +296,92 @@ pub async fn dispatch_request(
         );
     }
 
+    let req_header_ver = api_key.request_header_version(api_version);
+
+    // Zero-copy mutable fast path for Produce: keep `raw_frame` mutable so RecordBatch v2
+    // baseOffset and partitionLeaderEpoch are patched in place without copying the payload.
+    if api_key == ApiKey::Produce {
+        let started = Instant::now();
+        let mut produce_records = 0u64;
+        let mut produce_bytes = 0u64;
+        let res = match messaging::handle_produce_mut(
+            broker,
+            conn,
+            api_version,
+            req_header_ver,
+            &mut raw_frame,
+            pending_out,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                produce_records = outcome.records;
+                produce_bytes = outcome.bytes;
+                if outcome.acks == 0 {
+                    Ok(DispatchResult::NoReply)
+                } else if let Some(resp) = outcome.fallback_resp {
+                    Ok(DispatchResult::Reply(encode_response(
+                        ApiKey::Produce,
+                        api_version,
+                        outcome.correlation_id,
+                        &resp,
+                    )?))
+                } else {
+                    Ok(DispatchResult::ReplyInPendingOut)
+                }
+            }
+            Err(e) => Err(e),
+        };
+        conn_metrics.record_produce(
+            res.is_ok(),
+            started.elapsed().as_secs_f64(),
+            produce_records,
+            produce_bytes,
+            started,
+        );
+        return res;
+    }
+
+    if api_key == ApiKey::Fetch {
+        let started = Instant::now();
+        match messaging::try_handle_fetch_fast(
+            broker,
+            conn,
+            api_version,
+            req_header_ver,
+            &raw_frame,
+            fetch_hdr_buf,
+        ) {
+            Ok(Some(plan)) => {
+                let fetch_bytes = plan.file_slice.len as u64;
+                conn_metrics.record_fetch(
+                    true,
+                    started.elapsed().as_secs_f64(),
+                    fetch_bytes,
+                    started,
+                );
+                return Ok(DispatchResult::FetchFast(plan));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                conn_metrics.record_fetch(false, started.elapsed().as_secs_f64(), 0, started);
+                return Err(e);
+            }
+        }
+    }
+
+    let mut cursor = raw_frame.freeze();
+    let header = RequestHeader::decode(&mut cursor, req_header_ver)?;
+
+    let ctx = RequestContext {
+        client_id: header.client_id.unwrap_or_default(),
+        client_host: conn.client_host.clone(),
+        principal: Arc::clone(&conn.principal),
+        api_version,
+        correlation_id: header.correlation_id,
+    };
+
     let started = Instant::now();
-    let api_label = format!("{api_key:?}");
     tracing::debug!(?api_key, api_version, corr = ctx.correlation_id, client = %ctx.client_id, "dispatch");
 
     let res: anyhow::Result<DispatchResult> = match api_key {
@@ -181,30 +413,11 @@ pub async fn dispatch_request(
                 &resp,
             )?))
         }
-        ApiKey::Produce => {
-            let req = ProduceRequest::decode(&mut cursor, api_version)?;
-            let acks = req.acks;
-            let resp = messaging::handle_produce(broker, &ctx, req).await;
-            if acks == 0 {
-                Ok(DispatchResult::NoReply)
-            } else {
-                Ok(DispatchResult::Reply(encode_response(
-                    api_key,
-                    api_version,
-                    ctx.correlation_id,
-                    &resp,
-                )?))
-            }
-        }
+        ApiKey::Produce => unreachable!("handled by mutable Produce fast path above"),
         ApiKey::Fetch => {
             let req = FetchRequest::decode(&mut cursor, api_version)?;
-            let resp = messaging::handle_fetch(broker, &ctx, req).await;
-            Ok(DispatchResult::Reply(encode_response(
-                api_key,
-                api_version,
-                ctx.correlation_id,
-                &resp,
-            )?))
+            let plan = messaging::handle_fetch_plan(broker, conn, &ctx, req).await?;
+            Ok(DispatchResult::FetchPlan(plan))
         }
         ApiKey::ListOffsets => {
             let req = ListOffsetsRequest::decode(&mut cursor, api_version)?;
@@ -659,17 +872,23 @@ pub async fn dispatch_request(
         other => anyhow::bail!("unimplemented Kafka ApiKey {:?}", other),
     };
 
-    let status = if res.is_ok() { "ok" } else { "err" };
-    broker
-        .metrics
-        .requests_total
-        .with_label_values(&[&api_label, status])
-        .inc();
-    broker
-        .metrics
-        .request_duration_seconds
-        .with_label_values(&[&api_label])
-        .observe(started.elapsed().as_secs_f64());
+    match api_key {
+        ApiKey::Fetch => {
+            let fetch_bytes = match &res {
+                Ok(DispatchResult::FetchPlan(plan)) => plan.file_bytes as u64,
+                _ => 0,
+            };
+            conn_metrics.record_fetch(
+                res.is_ok(),
+                started.elapsed().as_secs_f64(),
+                fetch_bytes,
+                started,
+            );
+        }
+        other => {
+            conn_metrics.record_other(other, res.is_ok(), started.elapsed().as_secs_f64());
+        }
+    }
 
     res
 }
@@ -754,7 +973,7 @@ fn handle_sasl_authenticate(
             principal,
             final_response,
         }) => {
-            conn.principal = principal;
+            conn.principal = Arc::new(principal);
             conn.authenticated = true;
             conn.sasl_session = None;
             let resp = SaslAuthenticateResponse::default()
@@ -793,17 +1012,17 @@ fn handle_bare_sasl_frame(
     let creds = broker.credential_lookup();
     match session.step(raw, &creds) {
         Ok(SaslStepOutput::Continue(challenge)) => {
-            Ok(DispatchResult::Reply(Bytes::from(challenge)))
+            Ok(DispatchResult::Reply(frame_bytes(&challenge)?))
         }
         Ok(SaslStepOutput::Complete {
             principal,
             final_response,
         }) => {
-            conn.principal = principal;
+            conn.principal = Arc::new(principal);
             conn.authenticated = true;
             conn.sasl_session = None;
             conn.sasl_bare_mode = false;
-            Ok(DispatchResult::Reply(Bytes::from(final_response)))
+            Ok(DispatchResult::Reply(frame_bytes(&final_response)?))
         }
         Err(e) => anyhow::bail!("SASL authentication failed: {e}"),
     }
