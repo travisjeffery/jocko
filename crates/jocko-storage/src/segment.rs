@@ -713,6 +713,9 @@ impl Segment {
         }
         self.cursor_at_end = true;
 
+        if let Some(spans) = &mut self.batch_spans {
+            spans.reserve(frames.len());
+        }
         for &(frame, meta) in frames {
             let position = self.size_bytes;
             if position == 0 || self.bytes_since_last_index >= self.index_interval_bytes {

@@ -16,10 +16,12 @@ use tokio_rustls::server::TlsStream;
 /// Maximum incoming Kafka wire frame size (128 MiB guard).
 const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
 
-/// Initial per-connection read buffer capacity (absorbs an 8-frame 16 KiB Produce pipeline in one read()).
-const READ_BUF_CAPACITY: usize = 192 * 1024;
-/// Minimum spare capacity reserved before reading from the socket.
-const READ_BUF_MIN_SPARE: usize = 64 * 1024;
+/// Initial per-connection read buffer capacity (256 KiB; absorbs an 8-frame 16 KiB Produce pipeline
+/// with room to reclaim in place without reallocating).
+const READ_BUF_CAPACITY: usize = 256 * 1024;
+/// Minimum spare capacity kept before reading from the socket. Kept well below `READ_BUF_CAPACITY`
+/// so `BytesMut::reserve` reclaims the backing buffer in place when `refcount == 1`.
+const READ_BUF_MIN_SPARE: usize = 144 * 1024;
 /// Maximum number of pipelined replies coalesced into a single `write_all` when additional
 /// complete frames are already buffered in `read_buf`.
 const MAX_COALESCED_REPLIES: usize = 8;
@@ -31,6 +33,10 @@ const MAX_COALESCED_BYTES: usize = 8 * 1024;
 const SENDFILE_MIN_BYTES: usize = 4096;
 
 trait FrameTransport: AsyncRead + AsyncWrite + Unpin {
+    /// Non-blocking opportunistic drain of any additional bytes already sitting in the kernel
+    /// socket buffer so pipelined Produce bursts coalesce into larger `writev` groups with zero wait.
+    fn try_read_more(&mut self, _buf: &mut BytesMut) {}
+
     fn write_framed<'a>(
         &'a mut self,
         framed: &'a [u8],
@@ -49,6 +55,13 @@ trait FrameTransport: AsyncRead + AsyncWrite + Unpin {
 }
 
 impl FrameTransport for TcpStream {
+    #[inline]
+    fn try_read_more(&mut self, buf: &mut BytesMut) {
+        if buf.capacity() - buf.len() >= 16 * 1024 {
+            let _ = self.try_read_buf(buf);
+        }
+    }
+
     async fn write_framed(&mut self, framed: &[u8]) -> anyhow::Result<()> {
         self.write_all(framed).await?;
         Ok(())
@@ -296,7 +309,7 @@ async fn read_next_frame<S: AsyncRead + Unpin>(
 ) -> anyhow::Result<Option<BytesMut>> {
     while buf.len() < 4 {
         if buf.capacity() - buf.len() < READ_BUF_MIN_SPARE {
-            buf.reserve(READ_BUF_CAPACITY);
+            buf.reserve(READ_BUF_MIN_SPARE);
         }
         let n = tokio::select! {
             _ = shutdown.changed() => {
@@ -399,50 +412,56 @@ where
         if !conn.sasl_bare_mode
             && (!requires_sasl || conn.authenticated)
             && is_produce_frame(&payload)
-            && next_complete_frame_is_produce(&read_buf)
         {
-            produce_frames.clear();
-            produce_frames.push(payload);
-            while produce_frames.len() < MAX_COALESCED_REPLIES
-                && next_complete_frame_is_produce(&read_buf)
-            {
-                let frame_len =
-                    i32::from_be_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]])
-                        as usize;
-                read_buf.advance(4);
-                produce_frames.push(read_buf.split_to(frame_len));
+            // Opportunistically drain any additional Produce frames already in the kernel socket
+            // buffer without blocking, maximizing single-lock `writev` group size.
+            if read_buf.len() < 128 * 1024 {
+                stream.try_read_more(&mut read_buf);
             }
-            let close_reply = match dispatch_produce_group(
-                &broker,
-                &mut conn,
-                &mut conn_metrics,
-                &mut pending_out,
-                &mut fetch_hdr_buf,
-                &mut produce_frames,
-                &mut group_results,
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(client_host = %conn.client_host, "kafka dispatch error: {e}");
-                    return Err(e);
+            if next_complete_frame_is_produce(&read_buf) {
+                produce_frames.clear();
+                produce_frames.push(payload);
+                while produce_frames.len() < MAX_COALESCED_REPLIES
+                    && next_complete_frame_is_produce(&read_buf)
+                {
+                    let frame_len =
+                        i32::from_be_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]])
+                            as usize;
+                    read_buf.advance(4);
+                    produce_frames.push(read_buf.split_to(frame_len));
                 }
-            };
-            produce_frames.clear();
-            if let Some(reply) = close_reply {
+                let close_reply = match dispatch_produce_group(
+                    &broker,
+                    &mut conn,
+                    &mut conn_metrics,
+                    &mut pending_out,
+                    &mut fetch_hdr_buf,
+                    &mut produce_frames,
+                    &mut group_results,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(client_host = %conn.client_host, "kafka dispatch error: {e}");
+                        return Err(e);
+                    }
+                };
+                produce_frames.clear();
+                if let Some(reply) = close_reply {
+                    if !pending_out.is_empty() {
+                        let _ = stream.write_framed(&pending_out).await;
+                    }
+                    let _ = stream.write_framed(&reply).await;
+                    return Ok(());
+                }
                 if !pending_out.is_empty() {
-                    let _ = stream.write_framed(&pending_out).await;
+                    stream.write_framed(&pending_out).await?;
+                    pending_out.clear();
+                    pending_replies = 0;
                 }
-                let _ = stream.write_framed(&reply).await;
-                return Ok(());
+                continue;
             }
-            if !pending_out.is_empty() {
-                stream.write_framed(&pending_out).await?;
-                pending_out.clear();
-                pending_replies = 0;
-            }
-            continue;
         }
 
         let frame = match dispatch_request(
