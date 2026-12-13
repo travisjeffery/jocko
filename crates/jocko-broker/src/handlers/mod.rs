@@ -5,6 +5,7 @@ pub mod security;
 pub mod transactions;
 
 use crate::broker::BrokerState;
+use crate::metrics::ConnectionMetrics;
 use crate::protocol_versions::{advertised_api_versions, is_supported};
 use bytes::{BufMut, Bytes, BytesMut};
 use jocko_security::{Principal, SaslMechanism, SaslServerSession, SaslStepOutput};
@@ -101,6 +102,7 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
 pub async fn dispatch_request(
     broker: &Arc<BrokerState>,
     conn: &mut ConnectionState,
+    conn_metrics: &mut ConnectionMetrics,
     mut raw_frame: BytesMut,
 ) -> anyhow::Result<DispatchResult> {
     // Handle SASL v0 bare framing (after SaslHandshake v0).
@@ -155,6 +157,8 @@ pub async fn dispatch_request(
     // baseOffset and partitionLeaderEpoch are patched in place without copying the payload.
     if api_key == ApiKey::Produce {
         let started = Instant::now();
+        let mut produce_records = 0u64;
+        let mut produce_bytes = 0u64;
         let res = match messaging::handle_produce_mut(
             broker,
             conn,
@@ -164,7 +168,9 @@ pub async fn dispatch_request(
         )
         .await
         {
-            Ok((acks, correlation_id, resp)) => {
+            Ok((acks, correlation_id, records, bytes, resp)) => {
+                produce_records = records;
+                produce_bytes = bytes;
                 if acks == 0 {
                     Ok(DispatchResult::NoReply)
                 } else {
@@ -178,9 +184,12 @@ pub async fn dispatch_request(
             }
             Err(e) => Err(e),
         };
-        broker
-            .metrics
-            .record_request(api_key, res.is_ok(), started.elapsed().as_secs_f64());
+        conn_metrics.record_produce(
+            res.is_ok(),
+            started.elapsed().as_secs_f64(),
+            produce_records,
+            produce_bytes,
+        );
         return res;
     }
 
@@ -700,9 +709,18 @@ pub async fn dispatch_request(
         other => anyhow::bail!("unimplemented Kafka ApiKey {:?}", other),
     };
 
-    broker
-        .metrics
-        .record_request(api_key, res.is_ok(), started.elapsed().as_secs_f64());
+    match api_key {
+        ApiKey::Fetch => {
+            let fetch_bytes = match &res {
+                Ok(DispatchResult::FetchPlan(plan)) => plan.file_bytes as u64,
+                _ => 0,
+            };
+            conn_metrics.record_fetch(res.is_ok(), started.elapsed().as_secs_f64(), fetch_bytes);
+        }
+        other => {
+            conn_metrics.record_other(other, res.is_ok(), started.elapsed().as_secs_f64());
+        }
+    }
 
     res
 }

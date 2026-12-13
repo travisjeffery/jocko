@@ -712,7 +712,7 @@ pub async fn handle_produce_mut(
     api_version: i16,
     req_header_ver: i16,
     raw_frame: &mut [u8],
-) -> anyhow::Result<(i16, i32, ProduceResponse)> {
+) -> anyhow::Result<(i16, i32, u64, u64, ProduceResponse)> {
     let parsed = parse_produce_frame_ranges(raw_frame, api_version, req_header_ver)?;
     let meta = broker.metadata_snapshot();
     let my_id = broker.config.broker_id;
@@ -733,6 +733,7 @@ pub async fn handle_produce_mut(
     };
 
     let mut total_bytes = 0usize;
+    let mut total_records = 0u64;
     let mut topic_responses = Vec::with_capacity(parsed.topics.len());
     let mut pending_acks: Vec<(usize, usize, String, i32, i64, i32)> = Vec::new();
 
@@ -856,11 +857,7 @@ pub async fn handle_produce_mut(
             };
             match append_res {
                 Ok(res) => {
-                    broker
-                        .metrics
-                        .produce_records_total
-                        .inc_by(res.record_count.max(0) as u64);
-                    broker.metrics.produce_bytes_total.inc_by(rec_len as u64);
+                    total_records += res.record_count.max(0) as u64;
 
                     let target_leo = res.last_offset + 1;
                     if acks == -1 && !single_isr && !res.duplicate {
@@ -957,6 +954,8 @@ pub async fn handle_produce_mut(
     Ok((
         acks,
         parsed.correlation_id,
+        total_records,
+        total_bytes as u64,
         ProduceResponse::default()
             .with_responses(topic_responses)
             .with_throttle_time_ms(throttle_ms),
@@ -1386,11 +1385,6 @@ pub async fn handle_fetch_plan(
             !t.partitions.is_empty()
         });
     }
-
-    broker
-        .metrics
-        .fetch_bytes_total
-        .inc_by(total_record_bytes as u64);
 
     let throttle_ms = if is_follower || meta.client_quotas.is_empty() {
         0

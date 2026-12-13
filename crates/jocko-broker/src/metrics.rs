@@ -1,4 +1,5 @@
 use kafka_protocol::messages::ApiKey;
+use prometheus::local::LocalHistogram;
 use prometheus::{
     Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
     Registry, TextEncoder,
@@ -7,6 +8,137 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+/// Flush threshold for connection-local hot-path counters and histograms.
+const LOCAL_METRICS_FLUSH_BATCH: u32 = 64;
+
+/// Per-connection uncontended metrics accumulator for hot Produce/Fetch RPCs.
+///
+/// Batches atomic counter increments and histogram `f64` CAS updates across `LOCAL_METRICS_FLUSH_BATCH`
+/// requests and flushes automatically on `Drop` or non-hot admin requests.
+pub struct ConnectionMetrics {
+    global: BrokerMetrics,
+    pending_hot: u32,
+    produce_ok: u64,
+    produce_err: u64,
+    produce_records: u64,
+    produce_bytes: u64,
+    produce_duration: LocalHistogram,
+    fetch_ok: u64,
+    fetch_err: u64,
+    fetch_bytes: u64,
+    fetch_duration: LocalHistogram,
+}
+
+impl ConnectionMetrics {
+    pub fn new(global: BrokerMetrics) -> Self {
+        let produce_duration = global.produce_handles.duration.local();
+        let fetch_duration = global.fetch_handles.duration.local();
+        Self {
+            global,
+            pending_hot: 0,
+            produce_ok: 0,
+            produce_err: 0,
+            produce_records: 0,
+            produce_bytes: 0,
+            produce_duration,
+            fetch_ok: 0,
+            fetch_err: 0,
+            fetch_bytes: 0,
+            fetch_duration,
+        }
+    }
+
+    #[inline]
+    pub fn record_produce(&mut self, ok: bool, duration_secs: f64, records: u64, bytes: u64) {
+        if ok {
+            self.produce_ok += 1;
+        } else {
+            self.produce_err += 1;
+        }
+        self.produce_records += records;
+        self.produce_bytes += bytes;
+        self.produce_duration.observe(duration_secs);
+        self.pending_hot += 1;
+        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    pub fn record_fetch(&mut self, ok: bool, duration_secs: f64, bytes: u64) {
+        if ok {
+            self.fetch_ok += 1;
+        } else {
+            self.fetch_err += 1;
+        }
+        self.fetch_bytes += bytes;
+        self.fetch_duration.observe(duration_secs);
+        self.pending_hot += 1;
+        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    pub fn record_other(&mut self, api_key: ApiKey, ok: bool, duration_secs: f64) {
+        if self.pending_hot > 0 {
+            self.flush();
+        }
+        self.global.record_request(api_key, ok, duration_secs);
+    }
+
+    pub fn flush(&mut self) {
+        if self.pending_hot == 0 {
+            return;
+        }
+        if self.produce_ok > 0 || self.produce_err > 0 {
+            if self.produce_ok > 0 {
+                self.global.produce_handles.ok.inc_by(self.produce_ok);
+                self.produce_ok = 0;
+            }
+            if self.produce_err > 0 {
+                self.global.produce_handles.err.inc_by(self.produce_err);
+                self.produce_err = 0;
+            }
+            if self.produce_records > 0 {
+                self.global
+                    .produce_records_total
+                    .inc_by(self.produce_records);
+                self.produce_records = 0;
+            }
+            if self.produce_bytes > 0 {
+                self.global.produce_bytes_total.inc_by(self.produce_bytes);
+                self.produce_bytes = 0;
+            }
+            self.produce_duration.flush();
+        }
+
+        if self.fetch_ok > 0 || self.fetch_err > 0 {
+            if self.fetch_ok > 0 {
+                self.global.fetch_handles.ok.inc_by(self.fetch_ok);
+                self.fetch_ok = 0;
+            }
+            if self.fetch_err > 0 {
+                self.global.fetch_handles.err.inc_by(self.fetch_err);
+                self.fetch_err = 0;
+            }
+            if self.fetch_bytes > 0 {
+                self.global.fetch_bytes_total.inc_by(self.fetch_bytes);
+                self.fetch_bytes = 0;
+            }
+            self.fetch_duration.flush();
+        }
+
+        self.pending_hot = 0;
+    }
+}
+
+impl Drop for ConnectionMetrics {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 #[derive(Clone)]
 struct ApiMetricHandles {
@@ -197,6 +329,10 @@ impl BrokerMetrics {
             heartbeat_handles,
             api_versions_handles,
         }
+    }
+
+    pub fn new_connection_metrics(&self) -> ConnectionMetrics {
+        ConnectionMetrics::new(self.clone())
     }
 
     /// Record request count and latency without formatting or label-map locking on hot APIs.

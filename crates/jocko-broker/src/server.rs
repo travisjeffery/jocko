@@ -299,13 +299,14 @@ where
     S: FrameTransport,
 {
     let mut read_buf = BytesMut::with_capacity(READ_BUF_CAPACITY);
+    let mut conn_metrics = broker.metrics.new_connection_metrics();
     loop {
         let Some(payload) = read_next_frame(&mut stream, &mut read_buf, &mut shutdown).await?
         else {
             return Ok(());
         };
 
-        let frame = match dispatch_request(&broker, &mut conn, payload).await {
+        let frame = match dispatch_request(&broker, &mut conn, &mut conn_metrics, payload).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(client_host = %conn.client_host, "kafka dispatch error: {e}");
