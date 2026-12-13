@@ -136,7 +136,7 @@ Official client image (multi-platform index):
 | kafka-verifiable-producer.sh | PASS | 150 distinct values acknowledged with `acks=all` across all three partitions. |
 | kafka-verifiable-consumer.sh | PASS classic; PASS consumer | Each group consumed exactly those 150 values and committed offsets. |
 | kafka-producer-perf-test.sh | PASS | 1,000 LZ4 records acknowledged. |
-| kafka-consumer-perf-test.sh | PASS classic; PASS consumer | Each group consumed 1,000 records. These are correctness checks, not throughput benchmarks. |
+| kafka-consumer-perf-test.sh | PASS classic; PASS consumer | Each group consumed 1,000 records. These are correctness checks, not throughput benchmarks; see [benchmarks.md](benchmarks.md) for the benchmark harness. |
 
 ### Apache Kafka Ducktape system tests
 
