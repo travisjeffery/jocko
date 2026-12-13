@@ -5,6 +5,7 @@ use prometheus::{
     Registry, TextEncoder,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -12,13 +13,18 @@ use tokio::sync::watch;
 /// Flush threshold for connection-local hot-path counters and histograms.
 const LOCAL_METRICS_FLUSH_BATCH: u32 = 64;
 
+/// Maximum interval before flushing buffered connection-local metrics on low-rate or idle sockets.
+pub const LOCAL_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Per-connection uncontended metrics accumulator for hot Produce/Fetch RPCs.
 ///
 /// Batches atomic counter increments and histogram `f64` CAS updates across `LOCAL_METRICS_FLUSH_BATCH`
-/// requests and flushes automatically on `Drop` or non-hot admin requests.
+/// requests and flushes periodically (`LOCAL_METRICS_FLUSH_INTERVAL`), on idle connection waits,
+/// on non-hot admin requests, and on `Drop`.
 pub struct ConnectionMetrics {
     global: BrokerMetrics,
     pending_hot: u32,
+    last_flush: Instant,
     produce_ok: u64,
     produce_err: u64,
     produce_records: u64,
@@ -37,6 +43,7 @@ impl ConnectionMetrics {
         Self {
             global,
             pending_hot: 0,
+            last_flush: Instant::now(),
             produce_ok: 0,
             produce_err: 0,
             produce_records: 0,
@@ -50,7 +57,19 @@ impl ConnectionMetrics {
     }
 
     #[inline]
-    pub fn record_produce(&mut self, ok: bool, duration_secs: f64, records: u64, bytes: u64) {
+    pub fn has_pending(&self) -> bool {
+        self.pending_hot > 0
+    }
+
+    #[inline]
+    pub fn record_produce(
+        &mut self,
+        ok: bool,
+        duration_secs: f64,
+        records: u64,
+        bytes: u64,
+        now: Instant,
+    ) {
         if ok {
             self.produce_ok += 1;
         } else {
@@ -60,8 +79,10 @@ impl ConnectionMetrics {
         self.produce_bytes += bytes;
         self.produce_duration.observe(duration_secs);
         self.pending_hot += 1;
-        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH {
-            self.flush();
+        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH
+            || now.saturating_duration_since(self.last_flush) >= LOCAL_METRICS_FLUSH_INTERVAL
+        {
+            self.flush_at(now);
         }
     }
 
@@ -72,6 +93,7 @@ impl ConnectionMetrics {
         avg_duration_secs: f64,
         records: u64,
         bytes: u64,
+        now: Instant,
     ) {
         self.produce_ok += count as u64;
         self.produce_records += records;
@@ -80,13 +102,15 @@ impl ConnectionMetrics {
             self.produce_duration.observe(avg_duration_secs);
         }
         self.pending_hot += count as u32;
-        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH {
-            self.flush();
+        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH
+            || now.saturating_duration_since(self.last_flush) >= LOCAL_METRICS_FLUSH_INTERVAL
+        {
+            self.flush_at(now);
         }
     }
 
     #[inline]
-    pub fn record_fetch(&mut self, ok: bool, duration_secs: f64, bytes: u64) {
+    pub fn record_fetch(&mut self, ok: bool, duration_secs: f64, bytes: u64, now: Instant) {
         if ok {
             self.fetch_ok += 1;
         } else {
@@ -95,8 +119,10 @@ impl ConnectionMetrics {
         self.fetch_bytes += bytes;
         self.fetch_duration.observe(duration_secs);
         self.pending_hot += 1;
-        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH {
-            self.flush();
+        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH
+            || now.saturating_duration_since(self.last_flush) >= LOCAL_METRICS_FLUSH_INTERVAL
+        {
+            self.flush_at(now);
         }
     }
 
@@ -109,6 +135,13 @@ impl ConnectionMetrics {
     }
 
     pub fn flush(&mut self) {
+        if self.pending_hot == 0 {
+            return;
+        }
+        self.flush_at(Instant::now());
+    }
+
+    fn flush_at(&mut self, now: Instant) {
         if self.pending_hot == 0 {
             return;
         }
@@ -151,6 +184,7 @@ impl ConnectionMetrics {
         }
 
         self.pending_hot = 0;
+        self.last_flush = now;
     }
 }
 
@@ -443,5 +477,28 @@ pub async fn serve_metrics_http(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_metrics_flushes_on_interval_without_hitting_batch_limit() {
+        let metrics = BrokerMetrics::new();
+        let mut conn = metrics.new_connection_metrics();
+        let t0 = Instant::now();
+
+        conn.record_produce(true, 0.001, 10, 1024, t0);
+        assert!(conn.has_pending());
+        assert_eq!(metrics.produce_records_total.get(), 0);
+
+        let t1 = t0 + LOCAL_METRICS_FLUSH_INTERVAL;
+        conn.record_produce(true, 0.001, 5, 512, t1);
+        assert!(!conn.has_pending());
+        assert_eq!(metrics.produce_records_total.get(), 15);
+        assert_eq!(metrics.produce_bytes_total.get(), 1536);
+        assert_eq!(metrics.produce_handles.ok.get(), 2);
     }
 }

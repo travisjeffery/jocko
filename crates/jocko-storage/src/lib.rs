@@ -868,4 +868,99 @@ mod tests {
             .unwrap();
         assert_eq!((off, ts), (5, 1050));
     }
+
+    #[test]
+    fn group_commit_no_sequence_does_not_bypass_idempotent_validation() {
+        use kafka_protocol::records::NO_SEQUENCE;
+
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Seed existing idempotent producer P=77 epoch=0 with sequences 0 and 1.
+        let b0 = make_idempotent_batch(77, 0, 0, false, &[(b"k0", Some(b"v0"))], 1000);
+        let b1 = make_idempotent_batch(77, 0, 1, false, &[(b"k1", Some(b"v1"))], 1001);
+        assert_eq!(
+            log.append_client_batches(&b0, 1, true).unwrap().base_offset,
+            0
+        );
+        assert_eq!(
+            log.append_client_batches(&b1, 1, true).unwrap().base_offset,
+            1
+        );
+
+        // Case 1: pipelined [NO_SEQUENCE, seq=0] while seq=0 is still in the 5-batch dedup window.
+        // The second batch must be detected as a duplicate of offset 0, never appended as fresh.
+        let mut no_seq_1 =
+            make_idempotent_batch(77, 0, NO_SEQUENCE, false, &[(b"kn1", Some(b"vn1"))], 1002)
+                .to_vec();
+        assert_eq!(
+            parse_batch_v2_header(&no_seq_1, true)
+                .unwrap()
+                .base_sequence,
+            NO_SEQUENCE
+        );
+        let mut dup_seq_0 =
+            make_idempotent_batch(77, 0, 0, false, &[(b"k0", Some(b"v0"))], 1003).to_vec();
+        let mut items: Vec<&mut [u8]> = vec![&mut no_seq_1, &mut dup_seq_0];
+        let mut results = Vec::new();
+        log.append_client_batches_group_mut(&mut items, 1, true, &mut results);
+        assert_eq!(results.len(), 2);
+        let r_noseq = results[0].as_ref().unwrap();
+        assert_eq!((r_noseq.base_offset, r_noseq.duplicate), (2, false));
+        let r_dup = results[1].as_ref().unwrap();
+        assert_eq!(
+            (r_dup.base_offset, r_dup.duplicate),
+            (0, true),
+            "seq=0 after NO_SEQUENCE must hit duplicate detection"
+        );
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Advance sequences 2..=5 so seq=0 falls out of the 5-batch dedup window.
+        for seq in 2..=5 {
+            let b =
+                make_idempotent_batch(77, 0, seq, false, &[(b"k", Some(b"v"))], 1010 + seq as i64);
+            log.append_client_batches(&b, 1, true).unwrap();
+        }
+        assert_eq!(log.log_end_offset(), 7);
+
+        // Case 2: pipelined [NO_SEQUENCE, seq=0] outside the 5-batch window must fail with
+        // OutOfOrderSequenceNumber instead of bypassing validate_append.
+        let mut no_seq_2 =
+            make_idempotent_batch(77, 0, NO_SEQUENCE, false, &[(b"kn2", Some(b"vn2"))], 1020)
+                .to_vec();
+        let mut ooo_seq_0 =
+            make_idempotent_batch(77, 0, 0, false, &[(b"ko", Some(b"vo"))], 1021).to_vec();
+        let mut items2: Vec<&mut [u8]> = vec![&mut no_seq_2, &mut ooo_seq_0];
+        let mut results2 = Vec::new();
+        log.append_client_batches_group_mut(&mut items2, 1, true, &mut results2);
+        assert_eq!(results2.len(), 2);
+        let r_noseq2 = results2[0].as_ref().unwrap();
+        assert_eq!((r_noseq2.base_offset, r_noseq2.duplicate), (7, false));
+        assert!(matches!(
+            results2[1],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 6,
+                actual: 0
+            })
+        ));
+        assert_eq!(log.log_end_offset(), 8);
+    }
+
+    #[test]
+    fn force_roll_segment_flushes_closing_indexes() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 4, 1000);
+        log.force_roll_segment().unwrap();
+
+        // Closing segment's buffered .index and .timeindex must be flushed before drop/flush().
+        let idx_len = std::fs::metadata(segment_index_path(tmp.path(), 0))
+            .unwrap()
+            .len();
+        let tidx_len = std::fs::metadata(tmp.path().join("00000000000000000000.timeindex"))
+            .unwrap()
+            .len();
+        assert_eq!(idx_len, 4 * index::OFFSET_INDEX_ENTRY_SIZE as u64);
+        assert_eq!(tidx_len, 4 * index::TIME_INDEX_ENTRY_SIZE as u64);
+    }
 }

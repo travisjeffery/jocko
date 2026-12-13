@@ -1,11 +1,13 @@
 use crate::broker::BrokerState;
 use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment, SingleFetchWirePlan};
 use crate::handlers::{ConnectionState, DispatchResult, dispatch_produce_group, dispatch_request};
+use crate::metrics::{ConnectionMetrics, LOCAL_METRICS_FLUSH_INTERVAL};
 use bytes::{Buf, BytesMut};
 use jocko_security::{Principal, extract_peer_principal};
 use kafka_protocol::messages::ApiKey;
 use kafka_protocol::protocol::StrBytes;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -306,12 +308,15 @@ async fn read_next_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     shutdown: &mut watch::Receiver<bool>,
+    conn_metrics: &mut ConnectionMetrics,
+    mut metrics_flush_sleep: Pin<&mut tokio::time::Sleep>,
 ) -> anyhow::Result<Option<BytesMut>> {
     while buf.len() < 4 {
         if buf.capacity() - buf.len() < READ_BUF_MIN_SPARE {
             buf.reserve(READ_BUF_MIN_SPARE);
         }
         let n = tokio::select! {
+            biased;
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     return Ok(None);
@@ -319,6 +324,13 @@ async fn read_next_frame<S: AsyncRead + Unpin>(
                 continue;
             }
             r = stream.read_buf(buf) => r?,
+            _ = &mut metrics_flush_sleep, if conn_metrics.has_pending() => {
+                conn_metrics.flush();
+                metrics_flush_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + LOCAL_METRICS_FLUSH_INTERVAL);
+                continue;
+            }
         };
         if n == 0 {
             if buf.is_empty() {
@@ -392,6 +404,8 @@ where
         Vec::with_capacity(MAX_COALESCED_REPLIES);
     let mut pending_replies = 0usize;
     let mut conn_metrics = broker.metrics.new_connection_metrics();
+    let metrics_flush_sleep = tokio::time::sleep(LOCAL_METRICS_FLUSH_INTERVAL);
+    tokio::pin!(metrics_flush_sleep);
     let requires_sasl = broker.config.security_protocol.requires_sasl();
     loop {
         if !pending_out.is_empty() && !has_complete_frame(&read_buf) {
@@ -400,7 +414,14 @@ where
             pending_replies = 0;
         }
 
-        let Some(payload) = read_next_frame(&mut stream, &mut read_buf, &mut shutdown).await?
+        let Some(payload) = read_next_frame(
+            &mut stream,
+            &mut read_buf,
+            &mut shutdown,
+            &mut conn_metrics,
+            metrics_flush_sleep.as_mut(),
+        )
+        .await?
         else {
             if !pending_out.is_empty() {
                 stream.write_framed(&pending_out).await?;

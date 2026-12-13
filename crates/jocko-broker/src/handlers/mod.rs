@@ -26,7 +26,7 @@ use kafka_protocol::messages::{
     IncrementalAlterConfigsRequest, InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest,
     ListGroupsRequest, ListOffsetsRequest, ListPartitionReassignmentsRequest,
     ListTransactionsRequest, MetadataRequest, OffsetCommitRequest, OffsetDeleteRequest,
-    OffsetFetchRequest, OffsetForLeaderEpochRequest, ProduceRequest, RequestHeader, ResponseHeader,
+    OffsetFetchRequest, OffsetForLeaderEpochRequest, RequestHeader, ResponseHeader,
     SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
     SyncGroupRequest, TxnOffsetCommitRequest, WriteTxnMarkersRequest,
 };
@@ -213,7 +213,7 @@ pub async fn dispatch_produce_group(
                 group_results,
             )? {
                 let avg_secs = started.elapsed().as_secs_f64() / handled as f64;
-                conn_metrics.record_produce_batch(handled, avg_secs, records, bytes);
+                conn_metrics.record_produce_batch(handled, avg_secs, records, bytes, started);
                 idx += handled;
                 continue;
             }
@@ -337,6 +337,7 @@ pub async fn dispatch_request(
             started.elapsed().as_secs_f64(),
             produce_records,
             produce_bytes,
+            started,
         );
         return res;
     }
@@ -353,12 +354,17 @@ pub async fn dispatch_request(
         ) {
             Ok(Some(plan)) => {
                 let fetch_bytes = plan.file_slice.len as u64;
-                conn_metrics.record_fetch(true, started.elapsed().as_secs_f64(), fetch_bytes);
+                conn_metrics.record_fetch(
+                    true,
+                    started.elapsed().as_secs_f64(),
+                    fetch_bytes,
+                    started,
+                );
                 return Ok(DispatchResult::FetchFast(plan));
             }
             Ok(None) => {}
             Err(e) => {
-                conn_metrics.record_fetch(false, started.elapsed().as_secs_f64(), 0);
+                conn_metrics.record_fetch(false, started.elapsed().as_secs_f64(), 0, started);
                 return Err(e);
             }
         }
@@ -407,21 +413,7 @@ pub async fn dispatch_request(
                 &resp,
             )?))
         }
-        ApiKey::Produce => {
-            let req = ProduceRequest::decode(&mut cursor, api_version)?;
-            let acks = req.acks;
-            let resp = messaging::handle_produce(broker, &ctx, req).await;
-            if acks == 0 {
-                Ok(DispatchResult::NoReply)
-            } else {
-                Ok(DispatchResult::Reply(encode_response(
-                    api_key,
-                    api_version,
-                    ctx.correlation_id,
-                    &resp,
-                )?))
-            }
-        }
+        ApiKey::Produce => unreachable!("handled by mutable Produce fast path above"),
         ApiKey::Fetch => {
             let req = FetchRequest::decode(&mut cursor, api_version)?;
             let plan = messaging::handle_fetch_plan(broker, conn, &ctx, req).await?;
@@ -886,7 +878,12 @@ pub async fn dispatch_request(
                 Ok(DispatchResult::FetchPlan(plan)) => plan.file_bytes as u64,
                 _ => 0,
             };
-            conn_metrics.record_fetch(res.is_ok(), started.elapsed().as_secs_f64(), fetch_bytes);
+            conn_metrics.record_fetch(
+                res.is_ok(),
+                started.elapsed().as_secs_f64(),
+                fetch_bytes,
+                started,
+            );
         }
         other => {
             conn_metrics.record_other(other, res.is_ok(), started.elapsed().as_secs_f64());

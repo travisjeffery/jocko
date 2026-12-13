@@ -634,7 +634,9 @@ impl PartitionLog {
                             let prev = &pending[slot].as_ref().expect("pending slot").meta;
                             if prev.producer_id == span.meta.producer_id {
                                 matched_pending = true;
-                                if span.meta.producer_epoch == prev.producer_epoch
+                                if prev.base_sequence != NO_SEQUENCE
+                                    && span.meta.base_sequence >= 0
+                                    && span.meta.producer_epoch == prev.producer_epoch
                                     && span.meta.base_sequence
                                         == ProducerStateStore::next_sequence(prev.last_sequence())
                                 {
@@ -1695,15 +1697,16 @@ impl PartitionLog {
         let now = now_epoch_ms();
         let mut g = self.inner.write();
         let next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
-        if let Some(active) = g.segments.last_mut()
-            && active.size_bytes == 0
-        {
-            return Ok(());
+        if let Some(active) = g.segments.last_mut() {
+            if active.size_bytes == 0 {
+                return Ok(());
+            }
+            active.flush()?;
         }
-        let new_seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now)?;
-        g.segments.push(new_seg);
         let dir = g.dir.clone();
         g.producer_state.persist_at(&dir, next_offset)?;
+        let new_seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now)?;
+        g.segments.push(new_seg);
         Ok(())
     }
 
