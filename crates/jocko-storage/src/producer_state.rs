@@ -80,6 +80,8 @@ pub struct ProducerStateStore {
     /// `None` indicates either no snapshot file or a legacy snapshot written before offset tracking.
     #[serde(default)]
     pub snapshot_offset: Option<i64>,
+    #[serde(skip)]
+    active_txn_count: usize,
 }
 
 impl ProducerStateStore {
@@ -90,8 +92,15 @@ impl ProducerStateStore {
             return Ok((Self::default(), false));
         }
         let data = fs::read(&path)?;
-        match serde_json::from_slice(&data) {
-            Ok(store) => Ok((store, true)),
+        match serde_json::from_slice::<Self>(&data) {
+            Ok(mut store) => {
+                store.active_txn_count = store
+                    .producers
+                    .values()
+                    .filter(|p| p.current_txn_start_offset.is_some())
+                    .count();
+                Ok((store, true))
+            }
             Err(e) => {
                 tracing::warn!("corrupt producer-state.json at {:?}: {e}; rebuilding", path);
                 Ok((Self::default(), false))
@@ -232,12 +241,15 @@ impl ProducerStateStore {
         if producer_epoch > entry.producer_epoch {
             entry.producer_epoch = producer_epoch;
             entry.recent_batches.clear();
-            entry.current_txn_start_offset = None;
+            if entry.current_txn_start_offset.take().is_some() {
+                self.active_txn_count = self.active_txn_count.saturating_sub(1);
+            }
         }
         entry.last_timestamp = timestamp;
 
         if is_transactional && entry.current_txn_start_offset.is_none() {
             entry.current_txn_start_offset = Some(base_offset);
+            self.active_txn_count += 1;
         }
 
         if base_sequence != NO_SEQUENCE {
@@ -282,19 +294,24 @@ impl ProducerStateStore {
         entry.coordinator_epoch = coordinator_epoch;
         entry.last_timestamp = timestamp;
 
-        if let Some(first_offset) = entry.current_txn_start_offset.take()
-            && !is_commit
-        {
-            self.aborted_transactions.push(AbortedTransaction {
-                producer_id,
-                first_offset,
-                last_offset: marker_offset,
-            });
+        if let Some(first_offset) = entry.current_txn_start_offset.take() {
+            self.active_txn_count = self.active_txn_count.saturating_sub(1);
+            if !is_commit {
+                self.aborted_transactions.push(AbortedTransaction {
+                    producer_id,
+                    first_offset,
+                    last_offset: marker_offset,
+                });
+            }
         }
     }
 
     /// Earliest offset of any ongoing (uncommitted) transaction, if any.
+    #[inline]
     pub fn first_unstable_offset(&self) -> Option<i64> {
+        if self.active_txn_count == 0 {
+            return None;
+        }
         self.producers
             .values()
             .filter_map(|p| p.current_txn_start_offset)
@@ -380,6 +397,7 @@ impl ProducerStateStore {
                 && start >= target_offset
             {
                 entry.current_txn_start_offset = None;
+                self.active_txn_count = self.active_txn_count.saturating_sub(1);
             }
         }
     }

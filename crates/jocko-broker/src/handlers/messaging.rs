@@ -4,7 +4,7 @@ use crate::handlers::{ConnectionLogCache, ConnectionState, RequestContext};
 use crate::protocol_versions::advertised_api_versions;
 use bytes::{BufMut, Bytes, BytesMut};
 use jocko_security::{AclOperation, ResourceType};
-use jocko_storage::{IsolationLevel, SegmentSlice};
+use jocko_storage::{IsolationLevel, SegmentSlice, SingleSliceRead};
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::fetch_response::AbortedTransaction as WireAbortedTxn;
 use kafka_protocol::messages::list_offsets_response::{
@@ -35,6 +35,184 @@ use uuid::Uuid;
 pub enum FetchWireSegment {
     Bytes(Bytes),
     File(SegmentSlice),
+}
+
+/// Compact metadata for a zero-allocation single-partition `FetchResponse` whose wire header has
+/// already been encoded into the connection's reusable stack `[u8; 256]` buffer.
+#[derive(Debug, Clone)]
+pub struct SingleFetchWirePlan {
+    pub header_len: usize,
+    pub file_slice: SegmentSlice,
+    pub trailer_len: usize,
+}
+
+impl SingleFetchWirePlan {
+    /// Materialize into a single framed buffer (used for TLS, non-Linux targets, small fetches,
+    /// and wire-parity tests).
+    pub fn to_framed_bytes(&self, header_buf: &[u8; 256]) -> anyhow::Result<Bytes> {
+        let total = self.header_len + self.file_slice.len + self.trailer_len;
+        let mut buf = vec![0u8; total];
+        buf[..self.header_len].copy_from_slice(&header_buf[..self.header_len]);
+        self.file_slice
+            .read_into(&mut buf[self.header_len..self.header_len + self.file_slice.len])?;
+        if self.trailer_len > 0 {
+            let t_start = self.header_len + self.file_slice.len;
+            buf[t_start..t_start + self.trailer_len].fill(0);
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+struct StackBuf<'a> {
+    data: &'a mut [u8; 256],
+    len: usize,
+}
+
+impl<'a> StackBuf<'a> {
+    #[inline]
+    fn new(data: &'a mut [u8; 256]) -> Self {
+        Self { data, len: 0 }
+    }
+
+    #[inline]
+    fn put_u8(&mut self, v: u8) {
+        self.data[self.len] = v;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn put_i16(&mut self, v: i16) {
+        self.put_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
+    fn put_i32(&mut self, v: i32) {
+        self.put_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
+    fn put_i64(&mut self, v: i64) {
+        self.put_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
+    fn put_uvarint(&mut self, mut v: u32) {
+        while v >= 0x80 {
+            self.put_u8(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        self.put_u8(v as u8);
+    }
+
+    #[inline]
+    fn put_slice(&mut self, s: &[u8]) {
+        self.data[self.len..self.len + s.len()].copy_from_slice(s);
+        self.len += s.len();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_single_fetch_fast(
+    header_buf: &mut [u8; 256],
+    api_version: i16,
+    correlation_id: i32,
+    throttle_time_ms: i32,
+    session_id: i32,
+    topic_name: &str,
+    topic_id: Uuid,
+    partition_index: i32,
+    high_watermark: i64,
+    last_stable_offset: i64,
+    log_start_offset: i64,
+    file_slice: SegmentSlice,
+) -> anyhow::Result<SingleFetchWirePlan> {
+    if !(4..=18).contains(&api_version) {
+        anyhow::bail!("unsupported FetchResponse version {api_version}");
+    }
+    let flexible = api_version >= 12;
+    let mut hdr = StackBuf::new(header_buf);
+    // Placeholder for 4-byte Kafka frame length.
+    hdr.put_i32(0);
+
+    // ResponseHeader (v1 for flexible versions >= 12, v0 otherwise).
+    hdr.put_i32(correlation_id);
+    if flexible {
+        hdr.put_u8(0);
+    }
+
+    hdr.put_i32(throttle_time_ms);
+    if api_version >= 7 {
+        hdr.put_i16(0); // top-level error_code
+        hdr.put_i32(session_id);
+    }
+
+    // responses array length = 1
+    if flexible {
+        hdr.put_u8(2);
+    } else {
+        hdr.put_i32(1);
+    }
+
+    // FetchableTopicResponse
+    if api_version <= 12 {
+        let name_bytes = topic_name.as_bytes();
+        if flexible {
+            hdr.put_uvarint((name_bytes.len() + 1) as u32);
+        } else {
+            hdr.put_i16(name_bytes.len() as i16);
+        }
+        hdr.put_slice(name_bytes);
+    } else {
+        hdr.put_slice(topic_id.as_bytes());
+    }
+
+    // partitions array length = 1
+    if flexible {
+        hdr.put_u8(2);
+    } else {
+        hdr.put_i32(1);
+    }
+
+    // PartitionData
+    hdr.put_i32(partition_index);
+    hdr.put_i16(0); // error_code
+    hdr.put_i64(high_watermark);
+    hdr.put_i64(last_stable_offset);
+    if api_version >= 5 {
+        hdr.put_i64(log_start_offset);
+    }
+
+    // aborted_transactions = None (ReadUncommitted client fetch)
+    if flexible {
+        hdr.put_u8(0);
+    } else {
+        hdr.put_i32(-1);
+    }
+
+    if api_version >= 11 {
+        // preferred_read_replica = -1
+        hdr.put_i32(-1);
+    }
+
+    // records compact/regular length prefix
+    if flexible {
+        hdr.put_uvarint(u32::try_from(file_slice.len + 1)?);
+    } else {
+        hdr.put_i32(i32::try_from(file_slice.len)?);
+    }
+
+    let header_len = hdr.len;
+    let trailer_len = if flexible { 3 } else { 0 };
+    let payload_len = (header_len - 4) + file_slice.len + trailer_len;
+    let frame_len = i32::try_from(payload_len)
+        .map_err(|_| anyhow::anyhow!("FetchResponse exceeds i32::MAX"))?;
+    hdr.data[0..4].copy_from_slice(&frame_len.to_be_bytes());
+
+    Ok(SingleFetchWirePlan {
+        header_len,
+        file_slice,
+        trailer_len,
+    })
 }
 
 /// Complete framed Kafka `FetchResponse` wire plan, including the leading 4-byte frame length
@@ -504,6 +682,12 @@ impl<'a> SliceReader<'a> {
     }
 
     #[inline]
+    fn read_i8(&mut self) -> anyhow::Result<i8> {
+        let r = self.take(1)?;
+        Ok(self.buf[r.start] as i8)
+    }
+
+    #[inline]
     fn read_i16(&mut self) -> anyhow::Result<i16> {
         let r = self.take(2)?;
         Ok(i16::from_be_bytes([
@@ -520,6 +704,21 @@ impl<'a> SliceReader<'a> {
             self.buf[r.start + 1],
             self.buf[r.start + 2],
             self.buf[r.start + 3],
+        ]))
+    }
+
+    #[inline]
+    fn read_i64(&mut self) -> anyhow::Result<i64> {
+        let r = self.take(8)?;
+        Ok(i64::from_be_bytes([
+            self.buf[r.start],
+            self.buf[r.start + 1],
+            self.buf[r.start + 2],
+            self.buf[r.start + 3],
+            self.buf[r.start + 4],
+            self.buf[r.start + 5],
+            self.buf[r.start + 6],
+            self.buf[r.start + 7],
         ]))
     }
 
@@ -1666,6 +1865,298 @@ fn produce_err(index: i32, err: ResponseError) -> PartitionProduceResponse {
         .with_log_start_offset(-1)
 }
 
+struct ParsedSingleFetch {
+    correlation_id: i32,
+    client_id: Option<Range<usize>>,
+    min_bytes: i32,
+    max_bytes: i32,
+    session_id: i32,
+    session_epoch: i32,
+    topic_name: Range<usize>,
+    topic_id: Uuid,
+    partition: i32,
+    current_leader_epoch: i32,
+    fetch_offset: i64,
+    log_start_offset: i64,
+    partition_max_bytes: i32,
+}
+
+/// Parse a client `FetchRequest` (v4..=v18) without allocating when it targets a single topic,
+/// single partition, `ReadUncommitted`, empty `forgotten_topics_data`, and steady-state incremental
+/// or sessionless fetch. Returns `Ok(None)` to fall back to the full `FetchRequest::decode` path.
+fn parse_single_fetch_fast(
+    buf: &[u8],
+    api_version: i16,
+    req_header_ver: i16,
+) -> anyhow::Result<Option<ParsedSingleFetch>> {
+    if !(4..=18).contains(&api_version) {
+        return Ok(None);
+    }
+    let mut r = SliceReader::new(buf);
+    let _api_key = r.read_i16()?;
+    let _api_ver = r.read_i16()?;
+    let correlation_id = r.read_i32()?;
+    // RequestHeader client_id is always NullableString (i16 length) even in header v2.
+    let client_id = r.read_nullable_string(false)?;
+    if req_header_ver >= 2 {
+        r.skip_tagged_fields()?;
+    }
+
+    let flexible = api_version >= 12;
+    let replica_id = if api_version <= 14 { r.read_i32()? } else { -1 };
+    if replica_id >= 0 {
+        return Ok(None);
+    }
+    let _max_wait_ms = r.read_i32()?;
+    let min_bytes = r.read_i32()?;
+    let max_bytes = r.read_i32()?;
+    let isolation_level = r.read_i8()?;
+    if isolation_level != 0 {
+        return Ok(None);
+    }
+    let (session_id, session_epoch) = if api_version >= 7 {
+        (r.read_i32()?, r.read_i32()?)
+    } else {
+        (0, -1)
+    };
+    // Only handle sessionless fetches or steady-state incremental fetches in the fast path.
+    if api_version >= 7
+        && !(session_id == 0 && session_epoch < 0)
+        && !(session_id > 0 && session_epoch > 0)
+    {
+        return Ok(None);
+    }
+
+    let topic_count = r.read_array_len(flexible)?;
+    if topic_count != 1 {
+        return Ok(None);
+    }
+    let topic_name = if api_version <= 12 {
+        r.read_string(flexible)?
+    } else {
+        0..0
+    };
+    let topic_id = if api_version >= 13 {
+        let range = r.take(16)?;
+        Uuid::from_slice(&buf[range])?
+    } else {
+        Uuid::nil()
+    };
+    let part_count = r.read_array_len(flexible)?;
+    if part_count != 1 {
+        return Ok(None);
+    }
+    let partition = r.read_i32()?;
+    let current_leader_epoch = if api_version >= 9 { r.read_i32()? } else { -1 };
+    let fetch_offset = r.read_i64()?;
+    if api_version >= 12 {
+        let _last_fetched_epoch = r.read_i32()?;
+    }
+    let log_start_offset = if api_version >= 5 { r.read_i64()? } else { -1 };
+    let partition_max_bytes = r.read_i32()?;
+    if flexible {
+        r.skip_tagged_fields()?; // partition tagged fields
+        r.skip_tagged_fields()?; // topic tagged fields
+    }
+
+    if api_version >= 7 {
+        let forgotten_count = r.read_array_len(flexible)?;
+        if forgotten_count != 0 {
+            return Ok(None);
+        }
+    }
+    if api_version >= 11 {
+        let _rack_id = r.read_string(flexible)?;
+    }
+    if flexible {
+        let num_tags = r.read_uvarint()?;
+        for _ in 0..num_tags {
+            let tag = r.read_uvarint()?;
+            let size = r.read_uvarint()? as usize;
+            if tag == 1 {
+                // Tag 1 is `replica_state` (v15+), which could indicate a follower fetch.
+                return Ok(None);
+            }
+            r.take(size)?;
+        }
+    }
+
+    Ok(Some(ParsedSingleFetch {
+        correlation_id,
+        client_id,
+        min_bytes,
+        max_bytes,
+        session_id,
+        session_epoch,
+        topic_name,
+        topic_id,
+        partition,
+        current_leader_epoch,
+        fetch_offset,
+        log_start_offset,
+        partition_max_bytes,
+    }))
+}
+
+/// Zero-allocation fast path for steady-state single-topic, single-partition client `Fetch` RPCs
+/// when records are immediately available in a single segment.
+///
+/// Returns `Ok(Some(plan))` if fully handled without mutating or falling back; returns `Ok(None)`
+/// without mutating session state so the caller can run the general `FetchRequest::decode` path.
+pub fn try_handle_fetch_fast(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    api_version: i16,
+    req_header_ver: i16,
+    raw_frame: &[u8],
+    fetch_hdr_buf: &mut [u8; 256],
+) -> anyhow::Result<Option<SingleFetchWirePlan>> {
+    let Some(parsed) = parse_single_fetch_fast(raw_frame, api_version, req_header_ver)? else {
+        return Ok(None);
+    };
+
+    conn.ensure_metadata(broker);
+    let meta = &conn
+        .cached_meta
+        .as_ref()
+        .expect("cached_meta initialized by ensure_metadata")
+        .1;
+
+    let raw_name = if parsed.topic_name.is_empty() {
+        ""
+    } else {
+        std::str::from_utf8(&raw_frame[parsed.topic_name.clone()])?
+    };
+    let tmeta = if !raw_name.is_empty() {
+        match meta.topics.get(raw_name) {
+            Some(t) => t,
+            None => return Ok(None),
+        }
+    } else if !parsed.topic_id.is_nil() {
+        match meta.topic_by_id(&parsed.topic_id) {
+            Some(t) => t,
+            None => return Ok(None),
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let topic_name = tmeta.name.as_str();
+    if api_version <= 12 && topic_name.len() > 128 {
+        return Ok(None);
+    }
+
+    if !broker.authorize(
+        &conn.principal,
+        &conn.client_host,
+        ResourceType::Topic,
+        topic_name,
+        AclOperation::Read,
+    ) {
+        return Ok(None);
+    }
+
+    let Some(pmeta) = tmeta.partitions.get(&parsed.partition) else {
+        return Ok(None);
+    };
+    if pmeta.leader != broker.config.broker_id {
+        return Ok(None);
+    }
+    if parsed.current_leader_epoch >= 0 && parsed.current_leader_epoch != pmeta.leader_epoch {
+        return Ok(None);
+    }
+
+    let max_bytes = if parsed.max_bytes > 0 {
+        parsed.max_bytes as usize
+    } else {
+        10 * 1024 * 1024
+    };
+    let min_bytes = parsed.min_bytes.max(1) as usize;
+    let part_budget = if parsed.partition_max_bytes > 0 {
+        (parsed.partition_max_bytes as usize).min(max_bytes.max(1))
+    } else {
+        max_bytes
+    };
+
+    let Ok(log) = conn
+        .cached_logs
+        .get_or_open(broker, topic_name, parsed.partition)
+    else {
+        return Ok(None);
+    };
+
+    let Ok(SingleSliceRead::Single {
+        slice: Some(slice),
+        high_watermark,
+        last_stable_offset,
+        log_start_offset,
+    }) = log.read_single_slice(parsed.fetch_offset, part_budget, true)
+    else {
+        return Ok(None);
+    };
+
+    if slice.len < min_bytes {
+        return Ok(None);
+    }
+
+    // All read checks succeeded and data is ready; now advance incremental KIP-227 session
+    // in place (zero allocation). Only `Some(Ok(()))` advances session epoch.
+    let resp_session_id = if api_version >= 7 && parsed.session_id > 0 && parsed.session_epoch > 0 {
+        let part_state = CachedFetchPartition {
+            fetch_offset: parsed.fetch_offset,
+            current_leader_epoch: parsed.current_leader_epoch,
+            log_start_offset: parsed.log_start_offset,
+            partition_max_bytes: parsed.partition_max_bytes,
+        };
+        match broker.fetch_sessions.try_update_single_incremental(
+            parsed.session_id,
+            parsed.session_epoch,
+            topic_name,
+            parsed.topic_id,
+            parsed.partition,
+            &part_state,
+        ) {
+            Some(Ok(())) => parsed.session_id,
+            _ => return Ok(None),
+        }
+    } else {
+        0
+    };
+
+    let throttle_ms = if meta.client_quotas.is_empty() {
+        0
+    } else {
+        let client_id = match parsed.client_id {
+            Some(r) => std::str::from_utf8(&raw_frame[r]).unwrap_or(""),
+            None => "",
+        };
+        broker.quotas.record_and_throttle(
+            &meta.client_quotas,
+            &conn.principal.name,
+            client_id,
+            "consumer_byte_rate",
+            slice.len,
+        )
+    };
+
+    let plan = encode_single_fetch_fast(
+        fetch_hdr_buf,
+        api_version,
+        parsed.correlation_id,
+        throttle_ms,
+        resp_session_id,
+        topic_name,
+        tmeta.topic_id,
+        parsed.partition,
+        high_watermark,
+        last_stable_offset,
+        log_start_offset,
+        slice,
+    )?;
+
+    Ok(Some(plan))
+}
+
 pub async fn handle_fetch_plan(
     broker: &Arc<BrokerState>,
     conn: &mut ConnectionState,
@@ -2617,6 +3108,150 @@ mod tests {
                     "ProduceResponse wire mismatch on v{version} (err_code={err_code})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn single_fetch_fast_parse_and_response_match_kafka_protocol_all_versions() {
+        use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+        use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+        use kafka_protocol::messages::{ApiKey, RequestHeader};
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        let payload = b"fast-fetch-record-batch-payload-0123456789";
+        tmp.write_all(payload).unwrap();
+        tmp.flush().unwrap();
+        let file = Arc::new(tmp.reopen().unwrap());
+        let tid = Uuid::new_v4();
+
+        for version in 4..=18 {
+            let req_hdr_ver = ApiKey::Fetch.request_header_version(version);
+            let session_id = if version >= 7 { 77 } else { 0 };
+            let session_epoch = if version >= 7 { 5 } else { -1 };
+            let req = FetchRequest::default()
+                .with_replica_id((-1).into())
+                .with_max_wait_ms(500)
+                .with_min_bytes(1)
+                .with_max_bytes(1_048_576)
+                .with_isolation_level(0)
+                .with_session_id(session_id)
+                .with_session_epoch(session_epoch)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(if version <= 12 {
+                            TopicName::from(StrBytes::from_static_str("events"))
+                        } else {
+                            TopicName::default()
+                        })
+                        .with_topic_id(if version >= 13 { tid } else { Uuid::nil() })
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(2)
+                                .with_current_leader_epoch(if version >= 9 { 3 } else { -1 })
+                                .with_fetch_offset(100)
+                                .with_log_start_offset(if version >= 5 { 10 } else { -1 })
+                                .with_partition_max_bytes(524_288),
+                        ]),
+                ])
+                .with_rack_id(StrBytes::from_static_str("us-east-1a"));
+            let hdr = RequestHeader::default()
+                .with_request_api_key(ApiKey::Fetch as i16)
+                .with_request_api_version(version)
+                .with_correlation_id(8080)
+                .with_client_id(Some(StrBytes::from_static_str("consumer-1")));
+
+            let mut frame = BytesMut::new();
+            hdr.encode(&mut frame, req_hdr_ver).unwrap();
+            req.encode(&mut frame, version).unwrap();
+
+            let parsed = parse_single_fetch_fast(&frame, version, req_hdr_ver)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected fast fetch parse on v{version}"));
+            assert_eq!(parsed.correlation_id, 8080);
+            assert_eq!(
+                parsed.client_id.as_ref().map(|r| &frame[r.clone()]),
+                Some(b"consumer-1".as_slice())
+            );
+            assert_eq!(parsed.min_bytes, 1);
+            assert_eq!(parsed.max_bytes, 1_048_576);
+            assert_eq!(parsed.session_id, session_id);
+            assert_eq!(parsed.session_epoch, session_epoch);
+            if version <= 12 {
+                assert_eq!(&frame[parsed.topic_name.clone()], b"events");
+            } else {
+                assert_eq!(parsed.topic_id, tid);
+            }
+            assert_eq!(parsed.partition, 2);
+            assert_eq!(parsed.fetch_offset, 100);
+            assert_eq!(parsed.partition_max_bytes, 524_288);
+
+            let slice = SegmentSlice::new(
+                Arc::clone(&file),
+                tmp.path().to_path_buf(),
+                0,
+                payload.len(),
+                101,
+            );
+            let mut hdr_buf = [0u8; 256];
+            let fast_plan = encode_single_fetch_fast(
+                &mut hdr_buf,
+                version,
+                8080,
+                0,
+                session_id,
+                "events",
+                tid,
+                2,
+                200,
+                195,
+                10,
+                slice,
+            )
+            .unwrap();
+            let actual = fast_plan.to_framed_bytes(&hdr_buf).unwrap();
+
+            let expected_resp = FetchResponse::default()
+                .with_throttle_time_ms(0)
+                .with_error_code(0)
+                .with_session_id(session_id)
+                .with_responses(vec![
+                    FetchableTopicResponse::default()
+                        .with_topic(TopicName::from(StrBytes::from_static_str("events")))
+                        .with_topic_id(tid)
+                        .with_partitions(vec![
+                            PartitionData::default()
+                                .with_partition_index(2)
+                                .with_error_code(0)
+                                .with_high_watermark(200)
+                                .with_last_stable_offset(195)
+                                .with_log_start_offset(10)
+                                .with_aborted_transactions(None)
+                                .with_preferred_read_replica((-1).into())
+                                .with_records(Some(Bytes::from_static(payload))),
+                        ]),
+                ]);
+            let resp_hdr = ResponseHeader::default().with_correlation_id(8080);
+            let mut expected_payload = BytesMut::new();
+            resp_hdr
+                .encode(
+                    &mut expected_payload,
+                    FetchResponse::header_version(version),
+                )
+                .unwrap();
+            expected_resp
+                .encode(&mut expected_payload, version)
+                .unwrap();
+            let mut expected_framed = BytesMut::with_capacity(4 + expected_payload.len());
+            expected_framed.put_i32(expected_payload.len() as i32);
+            expected_framed.put_slice(&expected_payload);
+
+            assert_eq!(
+                actual.as_ref(),
+                expected_framed.as_ref(),
+                "SingleFetchWirePlan wire mismatch on v{version}"
+            );
         }
     }
 }

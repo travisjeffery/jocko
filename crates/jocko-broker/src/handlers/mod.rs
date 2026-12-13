@@ -147,6 +147,8 @@ pub enum DispatchResult {
     ReplyInPendingOut,
     /// Send a framed `FetchResponse` plan (already length-prefixed; eligible for zero-copy `sendfile`).
     FetchPlan(messaging::FetchWirePlan),
+    /// Send a stack-allocated single-slice `FetchResponse` plan (zero heap allocation, `sendfile`).
+    FetchFast(messaging::SingleFetchWirePlan),
     /// Produce with `acks == 0` expects NO response on the wire.
     NoReply,
     /// Protocol or authentication error requiring the server to close the connection
@@ -193,6 +195,7 @@ pub async fn dispatch_request(
     conn: &mut ConnectionState,
     conn_metrics: &mut ConnectionMetrics,
     pending_out: &mut BytesMut,
+    fetch_hdr_buf: &mut [u8; 256],
     mut raw_frame: BytesMut,
 ) -> anyhow::Result<DispatchResult> {
     // Handle SASL v0 bare framing (after SaslHandshake v0).
@@ -284,6 +287,29 @@ pub async fn dispatch_request(
             produce_bytes,
         );
         return res;
+    }
+
+    if api_key == ApiKey::Fetch {
+        let started = Instant::now();
+        match messaging::try_handle_fetch_fast(
+            broker,
+            conn,
+            api_version,
+            req_header_ver,
+            &raw_frame,
+            fetch_hdr_buf,
+        ) {
+            Ok(Some(plan)) => {
+                let fetch_bytes = plan.file_slice.len as u64;
+                conn_metrics.record_fetch(true, started.elapsed().as_secs_f64(), fetch_bytes);
+                return Ok(DispatchResult::FetchFast(plan));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                conn_metrics.record_fetch(false, started.elapsed().as_secs_f64(), 0);
+                return Err(e);
+            }
+        }
     }
 
     let mut cursor = raw_frame.freeze();

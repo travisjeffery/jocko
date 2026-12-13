@@ -1,5 +1,5 @@
 use crate::broker::BrokerState;
-use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment};
+use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment, SingleFetchWirePlan};
 use crate::handlers::{ConnectionState, DispatchResult, dispatch_request};
 use bytes::{Buf, BytesMut};
 use jocko_security::{Principal, extract_peer_principal};
@@ -38,6 +38,12 @@ trait FrameTransport: AsyncRead + AsyncWrite + Unpin {
     fn write_fetch_plan<'a>(
         &'a mut self,
         plan: &'a FetchWirePlan,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'a;
+
+    fn write_single_fetch_plan<'a>(
+        &'a mut self,
+        header_buf: &'a [u8; 256],
+        plan: &'a SingleFetchWirePlan,
     ) -> impl Future<Output = anyhow::Result<()>> + Send + 'a;
 }
 
@@ -82,6 +88,34 @@ impl FrameTransport for TcpStream {
         self.write_all(&framed).await?;
         Ok(())
     }
+
+    async fn write_single_fetch_plan(
+        &mut self,
+        header_buf: &[u8; 256],
+        plan: &SingleFetchWirePlan,
+    ) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if plan.file_slice.len >= SENDFILE_MIN_BYTES {
+                const ZERO_TRAILER: [u8; 4] = [0u8; 4];
+                send_more_all(self, &header_buf[..plan.header_len]).await?;
+                sendfile_all(
+                    self,
+                    &plan.file_slice.file,
+                    plan.file_slice.position,
+                    plan.file_slice.len,
+                )
+                .await?;
+                if plan.trailer_len > 0 {
+                    self.write_all(&ZERO_TRAILER[..plan.trailer_len]).await?;
+                }
+                return Ok(());
+            }
+        }
+        let framed = plan.to_framed_bytes(header_buf)?;
+        self.write_all(&framed).await?;
+        Ok(())
+    }
 }
 
 impl FrameTransport for TlsStream<TcpStream> {
@@ -93,6 +127,17 @@ impl FrameTransport for TlsStream<TcpStream> {
 
     async fn write_fetch_plan(&mut self, plan: &FetchWirePlan) -> anyhow::Result<()> {
         let framed = plan.to_framed_bytes()?;
+        self.write_all(&framed).await?;
+        self.flush().await?;
+        Ok(())
+    }
+
+    async fn write_single_fetch_plan(
+        &mut self,
+        header_buf: &[u8; 256],
+        plan: &SingleFetchWirePlan,
+    ) -> anyhow::Result<()> {
+        let framed = plan.to_framed_bytes(header_buf)?;
         self.write_all(&framed).await?;
         self.flush().await?;
         Ok(())
@@ -310,6 +355,7 @@ where
 {
     let mut read_buf = BytesMut::with_capacity(READ_BUF_CAPACITY);
     let mut pending_out = BytesMut::with_capacity(1024);
+    let mut fetch_hdr_buf = [0u8; 256];
     let mut pending_replies = 0usize;
     let mut conn_metrics = broker.metrics.new_connection_metrics();
     loop {
@@ -332,6 +378,7 @@ where
             &mut conn,
             &mut conn_metrics,
             &mut pending_out,
+            &mut fetch_hdr_buf,
             payload,
         )
         .await
@@ -378,6 +425,16 @@ where
                     pending_replies = 0;
                 }
                 stream.write_fetch_plan(&plan).await?;
+            }
+            DispatchResult::FetchFast(plan) => {
+                if !pending_out.is_empty() {
+                    stream.write_framed(&pending_out).await?;
+                    pending_out.clear();
+                    pending_replies = 0;
+                }
+                stream
+                    .write_single_fetch_plan(&fetch_hdr_buf, &plan)
+                    .await?;
             }
             DispatchResult::NoReply => {}
             DispatchResult::CloseWithReply(reply) => {

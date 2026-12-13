@@ -55,6 +55,20 @@ pub struct ReadResult {
     pub aborted_transactions: Vec<AbortedTransaction>,
 }
 
+/// Result of a zero-allocation single-segment slice lookup (`PartitionLog::read_single_slice`).
+#[derive(Debug, Clone)]
+pub enum SingleSliceRead {
+    /// Complete result from zero or one segment (common case; zero heap allocation).
+    Single {
+        slice: Option<SegmentSlice>,
+        high_watermark: i64,
+        last_stable_offset: i64,
+        log_start_offset: i64,
+    },
+    /// Data spans multiple segments; caller should fall back to `read_slices`.
+    MultiSegment,
+}
+
 /// Result of locating contiguous segment file slices for zero-copy streaming of a partition read.
 #[derive(Debug, Clone)]
 pub struct ReadSlicesResult {
@@ -674,6 +688,83 @@ impl PartitionLog {
         drop(g);
         self.append_notify.notify_waiters();
         Ok(new_leo)
+    }
+
+    /// Zero-allocation fast path for `ReadUncommitted` client fetches whose result fits in a
+    /// single segment (99.9%+ of sustained consume traffic).
+    pub fn read_single_slice(
+        &self,
+        fetch_offset: i64,
+        max_bytes: usize,
+        allow_single_oversize: bool,
+    ) -> Result<SingleSliceRead> {
+        let g = self.inner.read();
+        let leo = g
+            .segments
+            .last()
+            .map(|s| s.next_offset)
+            .unwrap_or(g.log_start_offset);
+        let hw = g.high_watermark;
+        let lso = match g.producer_state.first_unstable_offset() {
+            Some(u) => hw.min(u),
+            None => hw,
+        };
+
+        if fetch_offset < g.log_start_offset || fetch_offset > leo {
+            return Err(StorageError::OffsetOutOfRange {
+                requested: fetch_offset,
+                earliest: g.log_start_offset,
+                latest: leo,
+            });
+        }
+
+        if fetch_offset >= hw || max_bytes == 0 {
+            return Ok(SingleSliceRead::Single {
+                slice: None,
+                high_watermark: hw,
+                last_stable_offset: lso,
+                log_start_offset: g.log_start_offset,
+            });
+        }
+
+        let seg_start = g
+            .segments
+            .partition_point(|s| s.next_offset <= fetch_offset);
+        for (rel_idx, seg) in g.segments[seg_start..].iter().enumerate() {
+            if seg.next_offset <= fetch_offset {
+                continue;
+            }
+            if seg.base_offset >= hw {
+                break;
+            }
+            let Some(slice) =
+                seg.locate_read_slice(fetch_offset, hw, max_bytes, allow_single_oversize)?
+            else {
+                break;
+            };
+            // Check whether a later segment could contribute more bytes within `max_bytes`.
+            if slice.len < max_bytes && slice.next_offset < hw {
+                let next_idx = seg_start + rel_idx + 1;
+                if let Some(next_seg) = g.segments.get(next_idx)
+                    && next_seg.base_offset < hw
+                {
+                    return Ok(SingleSliceRead::MultiSegment);
+                }
+            }
+            return Ok(SingleSliceRead::Single {
+                slice: Some(slice),
+                high_watermark: hw,
+                last_stable_offset: lso,
+                log_start_offset: g.log_start_offset,
+            });
+        }
+
+        Ok(SingleSliceRead::Single {
+            slice: None,
+            high_watermark: hw,
+            last_stable_offset: lso,
+            log_start_offset: g.log_start_offset,
+        })
     }
 
     /// Locate contiguous segment file slice(s) starting at `fetch_offset` respecting

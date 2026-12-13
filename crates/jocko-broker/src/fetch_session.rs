@@ -78,6 +78,57 @@ impl FetchSessionCache {
         }
     }
 
+    /// Zero-allocation fast path for single-partition incremental fetch sessions (`session_epoch > 0`,
+    /// empty `forgotten`). Returns `Some(Ok(()))` when the session holds exactly this one partition
+    /// and was updated in place; returns `Some(Err(err))` on session error; returns `None` when the
+    /// session has multiple partitions or a different partition so the caller falls back to `process`.
+    pub fn try_update_single_incremental(
+        &self,
+        session_id: i32,
+        session_epoch: i32,
+        topic_name: &str,
+        topic_id: Uuid,
+        partition: i32,
+        part: &CachedFetchPartition,
+    ) -> Option<Result<(), ResponseError>> {
+        let now = Instant::now();
+        self.maybe_prune_expired(now);
+        let expired = {
+            let Some(mut sess) = self.sessions.get_mut(&session_id) else {
+                return Some(Err(ResponseError::FetchSessionIdNotFound));
+            };
+            if now.duration_since(sess.last_used) >= self.ttl {
+                true
+            } else {
+                if sess.epoch != session_epoch {
+                    return Some(Err(ResponseError::InvalidFetchSessionEpoch));
+                }
+                if sess.partitions.len() != 1 {
+                    return None;
+                }
+                let (ref existing_key, ref mut existing_part) = sess.partitions[0];
+                if existing_key.partition != partition
+                    || existing_key.topic_id != topic_id
+                    || existing_key.topic.as_str() != topic_name
+                {
+                    return None;
+                }
+                *existing_part = part.clone();
+                sess.epoch = if sess.epoch == i32::MAX {
+                    1
+                } else {
+                    sess.epoch + 1
+                };
+                sess.last_used = now;
+                return Some(Ok(()));
+            }
+        };
+        if expired {
+            self.sessions.remove(&session_id);
+        }
+        Some(Err(ResponseError::FetchSessionIdNotFound))
+    }
+
     /// Resolve an incoming `FetchRequest`'s session state and return the full effective
     /// list of topic-partitions to fetch (or a Kafka session error).
     pub fn process(
