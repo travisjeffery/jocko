@@ -1,4 +1,7 @@
-use crate::batch::{BATCH_PREFIX_SIZE, BatchMeta, RECORD_BATCH_HEADER_SIZE, parse_batch_v2_header};
+use crate::batch::{
+    BATCH_PREFIX_SIZE, BatchMeta, RECORD_BATCH_HEADER_SIZE, decode_control_marker_details,
+    parse_batch_v2_header, parse_batch_v2_header_only,
+};
 use crate::error::{Result, StorageError};
 use crate::index::{OffsetIndex, TimeIndex};
 use bytes::Bytes;
@@ -810,6 +813,41 @@ impl Segment {
             return Ok(Bytes::new());
         };
         slice.read_bytes()
+    }
+
+    /// Replay batch headers (and control marker payloads) starting at `from_offset` to rebuild
+    /// in-memory producer/transaction/epoch state after an un-snapshotted restart, without
+    /// reading data batch bodies.
+    pub fn replay_headers_from(
+        &self,
+        from_offset: i64,
+        f: &mut impl FnMut(&BatchMeta, Option<(bool, i32)>),
+    ) -> Result<()> {
+        if self.size_bytes == 0 || self.next_offset <= from_offset {
+            return Ok(());
+        }
+        let mut pos = self.offset_index.lookup(from_offset);
+        let mut header = [0u8; RECORD_BATCH_HEADER_SIZE];
+        while pos + RECORD_BATCH_HEADER_SIZE as u64 <= self.size_bytes {
+            read_exact_at_shared(&self.file, &self.log_path, &mut header, pos)?;
+            let meta = parse_batch_v2_header_only(&header)?;
+            let total_len = meta.total_len();
+            if pos + total_len as u64 > self.size_bytes {
+                break;
+            }
+            if meta.base_offset >= from_offset {
+                let control = if meta.is_control_batch() {
+                    let mut frame = vec![0u8; total_len];
+                    read_exact_at_shared(&self.file, &self.log_path, &mut frame, pos)?;
+                    decode_control_marker_details(&frame)
+                } else {
+                    None
+                };
+                f(&meta, control);
+            }
+            pos += total_len as u64;
+        }
+        Ok(())
     }
 
     /// Scan all batches in this segment (used by compaction and full inspection).

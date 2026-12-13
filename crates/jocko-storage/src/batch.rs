@@ -87,8 +87,8 @@ impl BatchMeta {
     }
 }
 
-/// Inspect a RecordBatch v2 header from raw bytes and verify its CRC32C checksum.
-pub fn parse_batch_v2_header(buf: &[u8], verify_crc: bool) -> Result<BatchMeta> {
+/// Parse only the fixed 61-byte header of a RecordBatch v2 frame (without requiring the body).
+pub fn parse_batch_v2_header_only(buf: &[u8]) -> Result<BatchMeta> {
     if buf.len() < RECORD_BATCH_HEADER_SIZE {
         return Err(StorageError::CorruptMessage(format!(
             "record batch truncated: {} < {RECORD_BATCH_HEADER_SIZE}",
@@ -102,13 +102,6 @@ pub fn parse_batch_v2_header(buf: &[u8], verify_crc: bool) -> Result<BatchMeta> 
             "invalid batch_length {batch_length}"
         )));
     }
-    let total_len = BATCH_PREFIX_SIZE + batch_length as usize;
-    if buf.len() < total_len {
-        return Err(StorageError::CorruptMessage(format!(
-            "record batch frame incomplete: {} < {total_len}",
-            buf.len()
-        )));
-    }
     let partition_leader_epoch = i32::from_be_bytes(buf[12..16].try_into().unwrap());
     let magic = buf[MAGIC_OFFSET] as i8;
     if magic != 2 {
@@ -117,14 +110,6 @@ pub fn parse_batch_v2_header(buf: &[u8], verify_crc: bool) -> Result<BatchMeta> 
         )));
     }
     let crc = u32::from_be_bytes(buf[17..21].try_into().unwrap());
-    if verify_crc {
-        let computed = crc32c(&buf[ATTRIBUTES_OFFSET..total_len]);
-        if computed != crc {
-            return Err(StorageError::CorruptMessage(format!(
-                "CRC32C mismatch: header={crc:#x}, computed={computed:#x}"
-            )));
-        }
-    }
     let attributes = i16::from_be_bytes(buf[21..23].try_into().unwrap());
     let last_offset_delta = i32::from_be_bytes(buf[23..27].try_into().unwrap());
     let base_timestamp = i64::from_be_bytes(buf[27..35].try_into().unwrap());
@@ -160,6 +145,28 @@ pub fn parse_batch_v2_header(buf: &[u8], verify_crc: bool) -> Result<BatchMeta> 
         base_sequence,
         records_count,
     })
+}
+
+/// Inspect a RecordBatch v2 header from raw bytes and verify its CRC32C checksum.
+pub fn parse_batch_v2_header(buf: &[u8], verify_crc: bool) -> Result<BatchMeta> {
+    let meta = parse_batch_v2_header_only(buf)?;
+    let total_len = meta.total_len();
+    if buf.len() < total_len {
+        return Err(StorageError::CorruptMessage(format!(
+            "record batch frame incomplete: {} < {total_len}",
+            buf.len()
+        )));
+    }
+    if verify_crc {
+        let computed = crc32c(&buf[ATTRIBUTES_OFFSET..total_len]);
+        if computed != meta.crc {
+            return Err(StorageError::CorruptMessage(format!(
+                "CRC32C mismatch: header={:#x}, computed={computed:#x}",
+                meta.crc
+            )));
+        }
+    }
+    Ok(meta)
 }
 
 /// Split an incoming Produce payload into individual validated RecordBatch v2 byte buffers.
@@ -336,8 +343,8 @@ pub fn build_control_batch(
     Ok(frame)
 }
 
-/// Inspect a control batch frame and return `Some(true)` for COMMIT, `Some(false)` for ABORT.
-pub fn decode_control_marker_type(frame: &[u8]) -> Option<bool> {
+/// Inspect a control batch frame and return `Some((is_commit, coordinator_epoch))`.
+pub fn decode_control_marker_details(frame: &[u8]) -> Option<(bool, i32)> {
     let meta = parse_batch_v2_header(frame, false).ok()?;
     if !meta.is_control_batch() {
         return None;
@@ -349,12 +356,23 @@ pub fn decode_control_marker_type(frame: &[u8]) -> Option<bool> {
     if key.len() < 4 {
         return None;
     }
-    let marker_type = i16::from_be_bytes([key[2], key[3]]);
-    match marker_type {
-        1 => Some(true),  // COMMIT
-        0 => Some(false), // ABORT
-        _ => None,
-    }
+    let is_commit = match i16::from_be_bytes([key[2], key[3]]) {
+        1 => true,  // COMMIT
+        0 => false, // ABORT
+        _ => return None,
+    };
+    let coordinator_epoch = rec
+        .value
+        .as_ref()
+        .filter(|v| v.len() >= 6)
+        .map(|v| i32::from_be_bytes([v[2], v[3], v[4], v[5]]))
+        .unwrap_or(0);
+    Some((is_commit, coordinator_epoch))
+}
+
+/// Inspect a control batch frame and return `Some(true)` for COMMIT, `Some(false)` for ABORT.
+pub fn decode_control_marker_type(frame: &[u8]) -> Option<bool> {
+    decode_control_marker_details(frame).map(|(is_commit, _)| is_commit)
 }
 
 /// Helper to build a simple RecordBatch v2 from `(key, value)` pairs (useful for internal topics and tests).

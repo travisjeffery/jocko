@@ -76,22 +76,36 @@ pub struct ProducerStateStore {
     pub producers: BTreeMap<i64, ProducerEntry>,
     pub aborted_transactions: Vec<AbortedTransaction>,
     pub leader_epochs: Vec<EpochEntry>,
+    /// Exclusive log offset through which this snapshot covers the commit log.
+    /// `None` indicates either no snapshot file or a legacy snapshot written before offset tracking.
+    #[serde(default)]
+    pub snapshot_offset: Option<i64>,
 }
 
 impl ProducerStateStore {
-    pub fn load(dir: &Path) -> Result<Self> {
+    /// Load `producer-state.json` if present, returning `(store, loaded_from_disk)`.
+    pub fn load_with_presence(dir: &Path) -> Result<(Self, bool)> {
         let path = dir.join("producer-state.json");
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok((Self::default(), false));
         }
         let data = fs::read(&path)?;
         match serde_json::from_slice(&data) {
-            Ok(store) => Ok(store),
+            Ok(store) => Ok((store, true)),
             Err(e) => {
                 tracing::warn!("corrupt producer-state.json at {:?}: {e}; rebuilding", path);
-                Ok(Self::default())
+                Ok((Self::default(), false))
             }
         }
+    }
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        Ok(Self::load_with_presence(dir)?.0)
+    }
+
+    pub fn persist_at(&mut self, dir: &Path, snapshot_offset: i64) -> Result<()> {
+        self.snapshot_offset = Some(snapshot_offset);
+        self.persist(dir)
     }
 
     pub fn persist(&self, dir: &Path) -> Result<()> {

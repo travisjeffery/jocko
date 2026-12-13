@@ -639,4 +639,87 @@ mod tests {
         let reopened = PartitionLog::open(tmp.path(), cfg).unwrap();
         assert_eq!(reopened.log_end_offset(), 2);
     }
+
+    #[test]
+    fn producer_state_recovers_after_unsnapshotted_restart() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Append two idempotent batches under leader epochs 1 and 2, flush to create a snapshot.
+        let b0 = make_idempotent_batch(101, 1, 0, false, &[(b"k0", Some(b"v0"))], 1000);
+        let r0 = log.append_client_batches(&b0, 1, true).unwrap();
+        assert_eq!(r0.base_offset, 0);
+        log.flush().unwrap();
+
+        // Append two more batches (one normal idempotent, one transactional + aborted) WITHOUT
+        // calling flush(), then delete producer-state.json to simulate a full un-snapshotted crash.
+        let b1 = make_idempotent_batch(
+            101,
+            1,
+            1,
+            false,
+            &[(b"k1", Some(b"v1")), (b"k2", Some(b"v2"))],
+            1001,
+        );
+        let r1 = log.append_client_batches(&b1, 2, true).unwrap();
+        assert_eq!(r1.base_offset, 1);
+
+        let txn_b = make_idempotent_batch(202, 0, 0, true, &[(b"tk", Some(b"tv"))], 1002);
+        let r_txn = log.append_client_batches(&txn_b, 2, true).unwrap();
+        assert_eq!(r_txn.base_offset, 3);
+        let abort_off = log.append_control_batch(2, 202, 0, false, 7, true).unwrap();
+        assert_eq!(abort_off, 4);
+
+        // Also leave an un-snapshotted batch AFTER the last persisted snapshot.
+        let b2 = make_idempotent_batch(101, 1, 3, false, &[(b"k3", Some(b"v3"))], 1003);
+        let r2 = log.append_client_batches(&b2, 3, true).unwrap();
+        assert_eq!(r2.base_offset, 5);
+        drop(log);
+
+        // Case 1: Reopen with partial snapshot (snapshot at offset 5, tail at offset 5..6).
+        let reopened_partial = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        // Duplicate of un-snapshotted batch b2 must be deduplicated cleanly.
+        let dup_b2 = reopened_partial
+            .append_client_batches(&b2, 3, true)
+            .unwrap();
+        assert!(dup_b2.duplicate);
+        assert_eq!(dup_b2.base_offset, 5);
+        // Stale epoch must be fenced.
+        let stale = make_idempotent_batch(101, 0, 0, false, &[(b"s", Some(b"v"))], 1004);
+        assert!(matches!(
+            reopened_partial.append_client_batches(&stale, 3, true),
+            Err(StorageError::InvalidProducerEpoch { .. })
+        ));
+        // Leader epoch 3 must be recovered from log tail.
+        assert_eq!(reopened_partial.offset_for_leader_epoch(2), (2, 5));
+        assert_eq!(reopened_partial.offset_for_leader_epoch(3), (3, 6));
+        drop(reopened_partial);
+
+        // Case 2: Delete producer-state.json completely and reopen -> full header replay rebuilds
+        // producer sequences, epochs, aborted transactions, coordinator epoch, and leader epochs.
+        std::fs::remove_file(tmp.path().join("producer-state.json")).unwrap();
+        let reopened_full = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        let dup_b2 = reopened_full.append_client_batches(&b2, 3, true).unwrap();
+        assert!(dup_b2.duplicate);
+        assert_eq!(dup_b2.base_offset, 5);
+        let dup_b1 = reopened_full.append_client_batches(&b1, 3, true).unwrap();
+        assert!(dup_b1.duplicate);
+        assert_eq!(dup_b1.base_offset, 1);
+        assert_eq!(reopened_full.offset_for_leader_epoch(1), (1, 1));
+        assert_eq!(reopened_full.offset_for_leader_epoch(2), (2, 5));
+        assert_eq!(reopened_full.offset_for_leader_epoch(3), (3, 6));
+
+        let read_rc = reopened_full
+            .read(0, 1024 * 1024, IsolationLevel::ReadCommitted, false, true)
+            .unwrap();
+        assert_eq!(read_rc.aborted_transactions.len(), 1);
+        assert_eq!(read_rc.aborted_transactions[0].producer_id, 202);
+        assert_eq!(read_rc.aborted_transactions[0].first_offset, 3);
+        let p202 = reopened_full
+            .describe_producers()
+            .into_iter()
+            .find(|p| p.producer_id == 202)
+            .unwrap();
+        assert_eq!(p202.coordinator_epoch, 7);
+    }
 }

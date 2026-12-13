@@ -1,5 +1,5 @@
 use crate::batch::{
-    BatchMeta, build_control_batch, decode_control_marker_type, parse_batch_v2_header,
+    BatchMeta, build_control_batch, decode_control_marker_details, parse_batch_v2_header,
     patch_batch_v2, split_and_normalize_batches,
 };
 use crate::cleaner::{CleanupStats, run_delete_retention, run_log_compaction};
@@ -139,7 +139,52 @@ impl PartitionLog {
 
         let log_start_offset = segments.first().map(|s| s.base_offset).unwrap_or(0);
         let leo = segments.last().map(|s| s.next_offset).unwrap_or(0);
-        let mut producer_state = ProducerStateStore::load(&dir)?;
+        let (mut producer_state, has_snapshot_file) = ProducerStateStore::load_with_presence(&dir)?;
+        let replay_from = match producer_state.snapshot_offset {
+            Some(snap) if snap >= log_start_offset && snap <= leo => snap,
+            Some(_) => {
+                // Snapshot offset is out of range (e.g. post-crash truncation); rebuild from log.
+                producer_state = ProducerStateStore::default();
+                log_start_offset
+            }
+            None if has_snapshot_file => {
+                // Legacy snapshot without snapshot_offset was written synchronously on every write.
+                leo
+            }
+            None => log_start_offset,
+        };
+        if replay_from < leo {
+            let seg_start = segments.partition_point(|s| s.next_offset <= replay_from);
+            for seg in &segments[seg_start..] {
+                seg.replay_headers_from(replay_from, &mut |meta, control| {
+                    producer_state
+                        .assign_leader_epoch(meta.partition_leader_epoch, meta.base_offset);
+                    if meta.is_control_batch() {
+                        if let Some((is_commit, coordinator_epoch)) = control {
+                            producer_state.record_control_batch(
+                                meta.producer_id,
+                                meta.producer_epoch,
+                                coordinator_epoch,
+                                meta.base_offset,
+                                is_commit,
+                                meta.max_timestamp,
+                            );
+                        }
+                    } else {
+                        producer_state.record_data_batch(
+                            meta.producer_id,
+                            meta.producer_epoch,
+                            meta.base_sequence,
+                            meta.last_sequence(),
+                            meta.base_offset,
+                            meta.last_offset(),
+                            meta.max_timestamp,
+                            meta.is_transactional(),
+                        );
+                    }
+                })?;
+            }
+        }
         if producer_state.leader_epochs.is_empty() && leo > 0 {
             producer_state.assign_leader_epoch(0, log_start_offset);
         }
@@ -290,7 +335,7 @@ impl PartitionLog {
             if append_ts >= 0 {
                 log_append_time = append_ts;
             }
-            Self::append_frame_locked(&mut g, frame, &meta, now)?;
+            let flushed = Self::append_frame_locked(&mut g, frame, &meta, now)?;
             g.producer_state.record_data_batch(
                 meta.producer_id,
                 meta.producer_epoch,
@@ -301,6 +346,10 @@ impl PartitionLog {
                 meta.max_timestamp,
                 meta.is_transactional(),
             );
+            if flushed {
+                let dir = g.dir.clone();
+                g.producer_state.persist_at(&dir, meta.next_offset())?;
+            }
             last_offset = meta.last_offset();
             total_records += meta.records_count.max(meta.last_offset_delta + 1);
         }
@@ -309,7 +358,6 @@ impl PartitionLog {
         if advance_hw {
             g.high_watermark = new_leo;
         }
-        g.producer_state.persist(&g.dir)?;
         let log_start_offset = g.log_start_offset;
         drop(g);
         self.append_notify.notify_waiters();
@@ -365,7 +413,9 @@ impl PartitionLog {
         if advance_hw {
             g.high_watermark = meta.next_offset();
         }
-        g.producer_state.persist(&g.dir)?;
+        let leo = meta.next_offset();
+        let dir = g.dir.clone();
+        g.producer_state.persist_at(&dir, leo)?;
         drop(g);
         self.append_notify.notify_waiters();
         Ok(base_offset)
@@ -400,14 +450,14 @@ impl PartitionLog {
             Self::maybe_roll_segment(&mut g, frame_len as u64, now)?;
             g.producer_state
                 .assign_leader_epoch(meta.partition_leader_epoch, meta.base_offset);
-            Self::append_frame_locked(&mut g, frame, &meta, now)?;
+            let flushed = Self::append_frame_locked(&mut g, frame, &meta, now)?;
 
             if meta.is_control_batch() {
-                if let Some(is_commit) = decode_control_marker_type(frame) {
+                if let Some((is_commit, coordinator_epoch)) = decode_control_marker_details(frame) {
                     g.producer_state.record_control_batch(
                         meta.producer_id,
                         meta.producer_epoch,
-                        0,
+                        coordinator_epoch,
                         meta.base_offset,
                         is_commit,
                         meta.max_timestamp,
@@ -425,6 +475,10 @@ impl PartitionLog {
                     meta.is_transactional(),
                 );
             }
+            if flushed {
+                let dir = g.dir.clone();
+                g.producer_state.persist_at(&dir, meta.next_offset())?;
+            }
         }
 
         let new_leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
@@ -432,7 +486,6 @@ impl PartitionLog {
         if clamped_hw > g.high_watermark {
             g.high_watermark = clamped_hw;
         }
-        g.producer_state.persist(&g.dir)?;
         drop(g);
         self.append_notify.notify_waiters();
         Ok(new_leo)
@@ -663,9 +716,10 @@ impl PartitionLog {
                 removed.delete_files()?;
             }
             let start = g.log_start_offset;
+            let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(start);
             let dir = g.dir.clone();
             g.producer_state.prune_below(start);
-            g.producer_state.persist(&dir)?;
+            g.producer_state.persist_at(&dir, leo)?;
         }
         Ok(g.log_start_offset)
     }
@@ -696,7 +750,8 @@ impl PartitionLog {
             g.high_watermark = new_leo;
         }
         g.producer_state.truncate_to(target_offset);
-        g.producer_state.persist(&g.dir)?;
+        let dir = g.dir.clone();
+        g.producer_state.persist_at(&dir, new_leo)?;
         Ok(())
     }
 
@@ -715,8 +770,9 @@ impl PartitionLog {
         {
             g.log_start_offset = first.base_offset;
             let start = g.log_start_offset;
+            let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(start);
             g.producer_state.prune_below(start);
-            g.producer_state.persist(&dir)?;
+            g.producer_state.persist_at(&dir, leo)?;
         }
 
         Ok(CleanupStats {
@@ -739,6 +795,8 @@ impl PartitionLog {
         }
         let new_seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now)?;
         g.segments.push(new_seg);
+        let dir = g.dir.clone();
+        g.producer_state.persist_at(&dir, next_offset)?;
         Ok(())
     }
 
@@ -764,6 +822,13 @@ impl PartitionLog {
         for seg in &mut g.segments {
             seg.flush()?;
         }
+        let leo = g
+            .segments
+            .last()
+            .map(|s| s.next_offset)
+            .unwrap_or(g.log_start_offset);
+        let dir = g.dir.clone();
+        g.producer_state.persist_at(&dir, leo)?;
         g.unflushed_messages = 0;
         g.last_flush_ms = now_epoch_ms();
         Ok(())
@@ -796,6 +861,8 @@ impl PartitionLog {
             if let Some(active) = g.segments.last_mut() {
                 active.flush()?;
             }
+            let dir = g.dir.clone();
+            g.producer_state.persist_at(&dir, next_offset)?;
             let seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now_ms)?;
             g.segments.push(seg);
         }
@@ -807,7 +874,7 @@ impl PartitionLog {
         frame: &[u8],
         meta: &BatchMeta,
         now_ms: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let active = g
             .segments
             .last_mut()
@@ -821,8 +888,9 @@ impl PartitionLog {
             active.flush()?;
             g.unflushed_messages = 0;
             g.last_flush_ms = now_ms;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
