@@ -6,7 +6,7 @@ pub mod transactions;
 
 use crate::broker::BrokerState;
 use crate::protocol_versions::{advertised_api_versions, is_supported};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use jocko_security::{Principal, SaslMechanism, SaslServerSession, SaslStepOutput};
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::{
@@ -53,14 +53,24 @@ pub struct ConnectionState {
 
 /// Outcome of dispatching a single framed Kafka wire request.
 pub enum DispatchResult {
-    /// Send this encoded response payload (without the 4-byte length prefix).
+    /// Send this framed response payload (already prefixed with the 4-byte Kafka length).
     Reply(Bytes),
     /// Send a framed `FetchResponse` plan (already length-prefixed; eligible for zero-copy `sendfile`).
     FetchPlan(messaging::FetchWirePlan),
     /// Produce with `acks == 0` expects NO response on the wire.
     NoReply,
-    /// Protocol or authentication error requiring the server to close the connection.
+    /// Protocol or authentication error requiring the server to close the connection
+    /// (already prefixed with the 4-byte Kafka length).
     CloseWithReply(Bytes),
+}
+
+fn frame_bytes(payload: &[u8]) -> anyhow::Result<Bytes> {
+    let len =
+        i32::try_from(payload.len()).map_err(|_| anyhow::anyhow!("response exceeds i32::MAX"))?;
+    let mut out = BytesMut::with_capacity(4 + payload.len());
+    out.put_i32(len);
+    out.put_slice(payload);
+    Ok(out.freeze())
 }
 
 fn encode_response<Resp: Encodable + HeaderVersion>(
@@ -69,7 +79,6 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
     correlation_id: i32,
     resp: &Resp,
 ) -> anyhow::Result<Bytes> {
-    let mut out = BytesMut::new();
     // Apache Kafka rule: ApiVersions ALWAYS uses ResponseHeader v0 regardless of request version.
     let header_version = if api_key == ApiKey::ApiVersions {
         0
@@ -77,8 +86,14 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
         Resp::header_version(api_version)
     };
     let hdr = ResponseHeader::default().with_correlation_id(correlation_id);
+    let payload_len = hdr.compute_size(header_version)? + resp.compute_size(api_version)?;
+    let frame_len =
+        i32::try_from(payload_len).map_err(|_| anyhow::anyhow!("response exceeds i32::MAX"))?;
+    let mut out = BytesMut::with_capacity(4 + payload_len);
+    out.put_i32(frame_len);
     hdr.encode(&mut out, header_version)?;
     resp.encode(&mut out, api_version)?;
+    debug_assert_eq!(out.len(), 4 + payload_len);
     Ok(out.freeze())
 }
 
@@ -790,7 +805,7 @@ fn handle_bare_sasl_frame(
     let creds = broker.credential_lookup();
     match session.step(raw, &creds) {
         Ok(SaslStepOutput::Continue(challenge)) => {
-            Ok(DispatchResult::Reply(Bytes::from(challenge)))
+            Ok(DispatchResult::Reply(frame_bytes(&challenge)?))
         }
         Ok(SaslStepOutput::Complete {
             principal,
@@ -800,7 +815,7 @@ fn handle_bare_sasl_frame(
             conn.authenticated = true;
             conn.sasl_session = None;
             conn.sasl_bare_mode = false;
-            Ok(DispatchResult::Reply(Bytes::from(final_response)))
+            Ok(DispatchResult::Reply(frame_bytes(&final_response)?))
         }
         Err(e) => anyhow::bail!("SASL authentication failed: {e}"),
     }

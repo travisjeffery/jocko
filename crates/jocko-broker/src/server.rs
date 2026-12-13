@@ -1,7 +1,7 @@
 use crate::broker::BrokerState;
 use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment};
 use crate::handlers::{ConnectionState, DispatchResult, dispatch_request};
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use jocko_security::{Principal, extract_peer_principal};
 use std::future::Future;
 use std::sync::Arc;
@@ -14,11 +14,21 @@ use tokio_rustls::server::TlsStream;
 /// Maximum incoming Kafka wire frame size (128 MiB guard).
 const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
 
+/// Initial per-connection read buffer capacity (absorbs pipelined Kafka requests in one read()).
+const READ_BUF_CAPACITY: usize = 128 * 1024;
+/// Minimum spare capacity reserved before reading from the socket.
+const READ_BUF_MIN_SPARE: usize = 32 * 1024;
+
 /// Minimum file payload size to use `sendfile()` instead of a single buffered `write_all`.
 #[cfg(target_os = "linux")]
 const SENDFILE_MIN_BYTES: usize = 4096;
 
 trait FrameTransport: AsyncRead + AsyncWrite + Unpin {
+    fn write_framed<'a>(
+        &'a mut self,
+        framed: &'a [u8],
+    ) -> impl Future<Output = anyhow::Result<()>> + Send + 'a;
+
     fn write_fetch_plan<'a>(
         &'a mut self,
         plan: &'a FetchWirePlan,
@@ -26,6 +36,11 @@ trait FrameTransport: AsyncRead + AsyncWrite + Unpin {
 }
 
 impl FrameTransport for TcpStream {
+    async fn write_framed(&mut self, framed: &[u8]) -> anyhow::Result<()> {
+        self.write_all(framed).await?;
+        Ok(())
+    }
+
     async fn write_fetch_plan(&mut self, plan: &FetchWirePlan) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -64,6 +79,12 @@ impl FrameTransport for TcpStream {
 }
 
 impl FrameTransport for TlsStream<TcpStream> {
+    async fn write_framed(&mut self, framed: &[u8]) -> anyhow::Result<()> {
+        self.write_all(framed).await?;
+        self.flush().await?;
+        Ok(())
+    }
+
     async fn write_fetch_plan(&mut self, plan: &FetchWirePlan) -> anyhow::Result<()> {
         let framed = plan.to_framed_bytes()?;
         self.write_all(&framed).await?;
@@ -220,6 +241,54 @@ pub async fn serve_kafka_listener(
     }
 }
 
+async fn read_next_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut BytesMut,
+    shutdown: &mut watch::Receiver<bool>,
+) -> anyhow::Result<Option<Bytes>> {
+    while buf.len() < 4 {
+        if buf.capacity() - buf.len() < READ_BUF_MIN_SPARE {
+            buf.reserve(READ_BUF_CAPACITY);
+        }
+        let n = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            r = stream.read_buf(buf) => r?,
+        };
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+    }
+
+    let frame_len = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if frame_len < 0 || (frame_len as usize) > MAX_FRAME_SIZE {
+        anyhow::bail!("invalid Kafka frame length: {frame_len}");
+    }
+    let frame_len = frame_len as usize;
+    let total_needed = 4 + frame_len;
+    if buf.len() < total_needed {
+        let missing = total_needed - buf.len();
+        buf.reserve(missing.max(READ_BUF_MIN_SPARE));
+        while buf.len() < total_needed {
+            let n = stream.read_buf(buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+        }
+    }
+
+    buf.advance(4);
+    let payload = buf.split_to(frame_len).freeze();
+    Ok(Some(payload))
+}
+
 async fn run_connection<S>(
     mut stream: S,
     broker: Arc<BrokerState>,
@@ -229,35 +298,14 @@ async fn run_connection<S>(
 where
     S: FrameTransport,
 {
-    let mut len_buf = [0u8; 4];
+    let mut read_buf = BytesMut::with_capacity(READ_BUF_CAPACITY);
     loop {
-        let read_res = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
-            r = stream.read_exact(&mut len_buf) => r,
+        let Some(payload) = read_next_frame(&mut stream, &mut read_buf, &mut shutdown).await?
+        else {
+            return Ok(());
         };
-        if let Err(e) = read_res {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                return Ok(());
-            }
-            return Err(e.into());
-        }
 
-        let frame_len = i32::from_be_bytes(len_buf);
-        if frame_len < 0 || (frame_len as usize) > MAX_FRAME_SIZE {
-            anyhow::bail!("invalid Kafka frame length: {frame_len}");
-        }
-
-        let mut payload = vec![0u8; frame_len as usize];
-        if frame_len > 0 {
-            stream.read_exact(&mut payload).await?;
-        }
-
-        let frame = match dispatch_request(&broker, &mut conn, Bytes::from(payload)).await {
+        let frame = match dispatch_request(&broker, &mut conn, payload).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(client_host = %conn.client_host, "kafka dispatch error: {e}");
@@ -266,25 +314,16 @@ where
         };
         match frame {
             DispatchResult::Reply(reply) => {
-                write_frame(&mut stream, &reply).await?;
+                stream.write_framed(&reply).await?;
             }
             DispatchResult::FetchPlan(plan) => {
                 stream.write_fetch_plan(&plan).await?;
             }
             DispatchResult::NoReply => {}
             DispatchResult::CloseWithReply(reply) => {
-                let _ = write_frame(&mut stream, &reply).await;
+                let _ = stream.write_framed(&reply).await;
                 return Ok(());
             }
         }
     }
-}
-
-async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) -> anyhow::Result<()> {
-    let len =
-        i32::try_from(payload.len()).map_err(|_| anyhow::anyhow!("response exceeds i32::MAX"))?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
-    Ok(())
 }
