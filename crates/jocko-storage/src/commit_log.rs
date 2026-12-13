@@ -6,8 +6,8 @@ use crate::cleaner::{CleanupStats, run_delete_retention, run_log_compaction};
 use crate::config::LogConfig;
 use crate::error::{Result, StorageError};
 use crate::producer_state::{AbortedTransaction, ActiveProducerInfo, ProducerStateStore};
-use crate::segment::{LOG_SUFFIX, Segment};
-use bytes::{Bytes, BytesMut};
+use crate::segment::{LOG_SUFFIX, Segment, SegmentSlice};
+use bytes::Bytes;
 use parking_lot::RwLock;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -478,39 +478,43 @@ impl PartitionLog {
             });
         }
 
-        // Locate the first segment that may contain `fetch_offset` and read sequentially across segments.
-        let mut combined = BytesMut::new();
+        // Locate contiguous file slice(s) under the read lock, then release the lock before file I/O.
+        let mut first_slice: Option<SegmentSlice> = None;
+        let mut extra_slices: Vec<SegmentSlice> = Vec::new();
+        let mut total_bytes = 0usize;
         let mut cursor_offset = fetch_offset;
         let mut remaining = max_bytes;
 
-        for seg in &g.segments {
+        let seg_start = g
+            .segments
+            .partition_point(|s| s.next_offset <= cursor_offset);
+        for seg in &g.segments[seg_start..] {
             if seg.next_offset <= cursor_offset {
                 continue;
             }
             if seg.base_offset >= max_visible_offset {
                 break;
             }
-            let chunk = seg.read_batches(
+            let Some(slice) = seg.locate_read_slice(
                 cursor_offset,
                 max_visible_offset,
                 remaining,
-                allow_single_oversize && combined.is_empty(),
-            )?;
-            if chunk.is_empty() {
+                allow_single_oversize && total_bytes == 0,
+            )?
+            else {
+                break;
+            };
+            cursor_offset = slice.next_offset;
+            total_bytes += slice.len;
+            if first_slice.is_none() {
+                first_slice = Some(slice);
+            } else {
+                extra_slices.push(slice);
+            }
+            if total_bytes >= max_bytes {
                 break;
             }
-            // Advance cursor past the last batch in chunk.
-            let mut pos = 0usize;
-            while pos < chunk.len() {
-                let meta = parse_batch_v2_header(&chunk[pos..], false)?;
-                cursor_offset = meta.next_offset();
-                pos += meta.total_len();
-            }
-            combined.extend_from_slice(&chunk);
-            if combined.len() >= max_bytes {
-                break;
-            }
-            remaining = max_bytes.saturating_sub(combined.len());
+            remaining = max_bytes.saturating_sub(total_bytes);
         }
 
         let aborted_transactions =
@@ -520,12 +524,29 @@ impl PartitionLog {
             } else {
                 Vec::new()
             };
+        let log_start_offset = g.log_start_offset;
+        drop(g);
+
+        let records = match (first_slice, extra_slices.is_empty()) {
+            (None, _) => Bytes::new(),
+            (Some(slice), true) => slice.read_bytes()?,
+            (Some(first), false) => {
+                let mut buf = vec![0u8; total_bytes];
+                first.read_into(&mut buf[..first.len])?;
+                let mut offset = first.len;
+                for slice in &extra_slices {
+                    slice.read_into(&mut buf[offset..offset + slice.len])?;
+                    offset += slice.len;
+                }
+                Bytes::from(buf)
+            }
+        };
 
         Ok(ReadResult {
-            records: combined.freeze(),
+            records,
             high_watermark: hw,
             last_stable_offset: lso,
-            log_start_offset: g.log_start_offset,
+            log_start_offset,
             aborted_transactions,
         })
     }

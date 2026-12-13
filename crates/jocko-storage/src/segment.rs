@@ -1,11 +1,12 @@
 use crate::batch::{BATCH_PREFIX_SIZE, BatchMeta, RECORD_BATCH_HEADER_SIZE, parse_batch_v2_header};
 use crate::error::{Result, StorageError};
 use crate::index::{OffsetIndex, TimeIndex};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use crc32c::crc32c;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const LOG_SUFFIX: &str = ".log";
 pub const INDEX_SUFFIX: &str = ".index";
@@ -75,6 +76,66 @@ fn read_exact_at(mut file: &File, buf: &mut [u8], pos: u64) -> std::io::Result<(
     file.read_exact(buf)
 }
 
+#[cfg(unix)]
+fn read_exact_at_shared(
+    file: &File,
+    _log_path: &Path,
+    buf: &mut [u8],
+    pos: u64,
+) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, pos)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_shared(
+    _file: &File,
+    log_path: &Path,
+    buf: &mut [u8],
+    pos: u64,
+) -> std::io::Result<()> {
+    let mut reader = File::open(log_path)?;
+    reader.seek(SeekFrom::Start(pos))?;
+    reader.read_exact(buf)
+}
+
+/// Compact in-memory batch boundary metadata tracked while appending/scanning a segment.
+#[derive(Debug, Clone, Copy)]
+struct BatchSpan {
+    base_offset: i64,
+    last_offset: i64,
+    position: u64,
+    len: u32,
+}
+
+/// Contiguous range of complete RecordBatch v2 frames inside a single segment file.
+#[derive(Debug, Clone)]
+pub struct SegmentSlice {
+    pub file: Arc<File>,
+    pub log_path: PathBuf,
+    pub position: u64,
+    pub len: usize,
+    pub next_offset: i64,
+}
+
+impl SegmentSlice {
+    /// Read the exact byte slice into `dst` (which must have length `self.len`).
+    pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
+        debug_assert_eq!(dst.len(), self.len);
+        read_exact_at_shared(&self.file, &self.log_path, dst, self.position)?;
+        Ok(())
+    }
+
+    /// Read the exact byte slice into a freshly allocated `Bytes` buffer in a single read.
+    pub fn read_bytes(&self) -> Result<Bytes> {
+        if self.len == 0 {
+            return Ok(Bytes::new());
+        }
+        let mut buf = vec![0u8; self.len];
+        self.read_into(&mut buf)?;
+        Ok(Bytes::from(buf))
+    }
+}
+
 pub fn segment_stem(base_offset: i64) -> String {
     format!("{base_offset:020}")
 }
@@ -93,7 +154,8 @@ pub struct Segment {
     log_path: PathBuf,
     recovery_path: PathBuf,
     has_checkpoint: bool,
-    file: File,
+    file: Arc<File>,
+    batch_spans: Option<Vec<BatchSpan>>,
     offset_index: OffsetIndex,
     time_index: TimeIndex,
 }
@@ -136,9 +198,11 @@ impl Segment {
         let mut valid_pos = 0u64;
         let mut bytes_since_last_index = 0u64;
         let mut has_checkpoint = false;
+        let mut batch_spans: Option<Vec<BatchSpan>> = None;
 
         if file_len == 0 {
             let _ = fs::remove_file(&recovery_path);
+            batch_spans = Some(Vec::new());
         } else if let Some(fast) = Self::try_fast_recovery(
             dir,
             base_offset,
@@ -175,6 +239,8 @@ impl Segment {
                 time_index.clear()?;
             }
 
+            let mut spans = Vec::new();
+            let mut spans_valid = true;
             let mut pos = 0usize;
             while pos + BATCH_PREFIX_SIZE <= raw.len() {
                 let slice = &raw[pos..];
@@ -214,6 +280,18 @@ impl Segment {
                             time_index.maybe_append(meta.max_timestamp, batch_last)?;
                             bytes_since_last_index = 0;
                         }
+                        if spans_valid {
+                            if let Ok(len_u32) = u32::try_from(total_len) {
+                                spans.push(BatchSpan {
+                                    base_offset: meta.base_offset,
+                                    last_offset: batch_last,
+                                    position: pos as u64,
+                                    len: len_u32,
+                                });
+                            } else {
+                                spans_valid = false;
+                            }
+                        }
                         if meta.max_timestamp > max_timestamp {
                             max_timestamp = meta.max_timestamp;
                             max_timestamp_offset = batch_last;
@@ -240,6 +318,9 @@ impl Segment {
                 time_index.truncate_after_offset(next_offset)?;
             }
             file.seek(SeekFrom::End(0))?;
+            if spans_valid {
+                batch_spans = Some(spans);
+            }
         }
 
         Ok(Self {
@@ -254,7 +335,8 @@ impl Segment {
             log_path,
             recovery_path,
             has_checkpoint,
-            file,
+            file: Arc::new(file),
+            batch_spans,
             offset_index,
             time_index,
         })
@@ -537,14 +619,27 @@ impl Segment {
     pub fn append(&mut self, frame: &[u8], meta: &BatchMeta) -> Result<u64> {
         self.invalidate_checkpoint();
         let position = self.size_bytes;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(frame)?;
+        (&*self.file).seek(SeekFrom::End(0))?;
+        (&*self.file).write_all(frame)?;
 
         if position == 0 || self.bytes_since_last_index >= self.index_interval_bytes {
             self.offset_index.append(meta.base_offset, position)?;
             self.time_index
                 .maybe_append(meta.max_timestamp, meta.last_offset())?;
             self.bytes_since_last_index = 0;
+        }
+
+        if let Some(spans) = &mut self.batch_spans {
+            if let Ok(len_u32) = u32::try_from(frame.len()) {
+                spans.push(BatchSpan {
+                    base_offset: meta.base_offset,
+                    last_offset: meta.last_offset(),
+                    position,
+                    len: len_u32,
+                });
+            } else {
+                self.batch_spans = None;
+            }
         }
 
         self.size_bytes += frame.len() as u64;
@@ -555,6 +650,146 @@ impl Segment {
             self.max_timestamp_offset = meta.last_offset();
         }
         Ok(position)
+    }
+
+    /// Locate a contiguous file range of complete RecordBatch v2 frames starting at the first batch
+    /// whose `last_offset >= fetch_offset`, stopping before any batch reaching `max_offset`, and
+    /// respecting `max_bytes` (with KIP-74 `allow_single_oversize` semantics).
+    pub fn locate_read_slice(
+        &self,
+        fetch_offset: i64,
+        max_offset: i64,
+        max_bytes: usize,
+        allow_single_oversize: bool,
+    ) -> Result<Option<SegmentSlice>> {
+        if self.size_bytes == 0 || fetch_offset >= self.next_offset || fetch_offset >= max_offset {
+            return Ok(None);
+        }
+
+        if let Some(spans) = &self.batch_spans {
+            let start_idx = spans.partition_point(|s| s.last_offset < fetch_offset);
+            if start_idx >= spans.len() {
+                return Ok(None);
+            }
+            let first = spans[start_idx];
+            if first.base_offset >= max_offset || first.last_offset >= max_offset {
+                return Ok(None);
+            }
+            let first_len = first.len as usize;
+            if first_len > max_bytes && !allow_single_oversize {
+                return Ok(None);
+            }
+
+            let slice_start = first.position;
+            let vis_end = if spans.last().is_some_and(|s| s.last_offset < max_offset) {
+                spans.len()
+            } else {
+                start_idx + spans[start_idx..].partition_point(|s| s.last_offset < max_offset)
+            };
+            let end_idx = if first_len >= max_bytes {
+                start_idx + 1
+            } else {
+                let max_bytes_u64 = max_bytes as u64;
+                let fit = spans[start_idx..vis_end].partition_point(|s| {
+                    (s.position - slice_start).saturating_add(s.len as u64) <= max_bytes_u64
+                });
+                (start_idx + fit).max(start_idx + 1)
+            };
+            let last = spans[end_idx - 1];
+            let slice_len = ((last.position - slice_start) + last.len as u64) as usize;
+            return Ok(Some(SegmentSlice {
+                file: Arc::clone(&self.file),
+                log_path: self.log_path.clone(),
+                position: slice_start,
+                len: slice_len,
+                next_offset: last.last_offset + 1,
+            }));
+        }
+
+        // Fallback when `batch_spans` was skipped by fast recovery: scan only 61-byte headers via
+        // `pread` starting from the sparse offset index, avoiding opening a new FD or reading bodies.
+        let mut pos = self.offset_index.lookup(fetch_offset);
+        let mut slice_start: Option<u64> = None;
+        let mut slice_len = 0usize;
+        let mut next_offset = fetch_offset;
+        let mut header = [0u8; RECORD_BATCH_HEADER_SIZE];
+
+        while pos + BATCH_PREFIX_SIZE as u64 <= self.size_bytes {
+            if pos + RECORD_BATCH_HEADER_SIZE as u64 > self.size_bytes {
+                return Err(StorageError::CorruptMessage(format!(
+                    "record batch truncated at pos {pos}"
+                )));
+            }
+            read_exact_at_shared(&self.file, &self.log_path, &mut header, pos)?;
+            let batch_base_offset = i64::from_be_bytes(header[0..8].try_into().unwrap());
+            let batch_length = i32::from_be_bytes(header[8..12].try_into().unwrap());
+            if batch_length < (RECORD_BATCH_HEADER_SIZE - BATCH_PREFIX_SIZE) as i32 {
+                return Err(StorageError::CorruptMessage(format!(
+                    "invalid batch length {batch_length} at pos {pos}"
+                )));
+            }
+            let total_len = BATCH_PREFIX_SIZE + batch_length as usize;
+            if pos + total_len as u64 > self.size_bytes {
+                return Err(StorageError::CorruptMessage(format!(
+                    "record batch frame incomplete at pos {pos}"
+                )));
+            }
+
+            // Stop if this batch begins at or past the visibility ceiling (HW or LSO).
+            if batch_base_offset >= max_offset {
+                break;
+            }
+
+            let magic = header[16] as i8;
+            if magic != 2 {
+                return Err(StorageError::InvalidRecord(format!(
+                    "expected RecordBatch magic 2, got {magic}"
+                )));
+            }
+            let last_offset_delta = i32::from_be_bytes(header[23..27].try_into().unwrap());
+            if last_offset_delta < 0 {
+                return Err(StorageError::CorruptMessage(format!(
+                    "negative last_offset_delta {last_offset_delta}"
+                )));
+            }
+            let batch_last = batch_base_offset + last_offset_delta as i64;
+            let batch_pos = pos;
+            pos += total_len as u64;
+
+            // Skip batches completely preceding fetch_offset.
+            if batch_last < fetch_offset {
+                continue;
+            }
+
+            // Do not expose a batch that straddles above max_offset.
+            if batch_last >= max_offset {
+                break;
+            }
+
+            if slice_len > 0 && slice_len + total_len > max_bytes {
+                break;
+            }
+            if slice_len == 0 && total_len > max_bytes && !allow_single_oversize {
+                break;
+            }
+
+            if slice_start.is_none() {
+                slice_start = Some(batch_pos);
+            }
+            slice_len += total_len;
+            next_offset = batch_last + 1;
+            if slice_len >= max_bytes {
+                break;
+            }
+        }
+
+        Ok(slice_start.map(|position| SegmentSlice {
+            file: Arc::clone(&self.file),
+            log_path: self.log_path.clone(),
+            position,
+            len: slice_len,
+            next_offset,
+        }))
     }
 
     /// Read complete RecordBatch v2 frames starting at the first batch whose `last_offset >= fetch_offset`,
@@ -569,67 +804,12 @@ impl Segment {
         max_bytes: usize,
         allow_single_oversize: bool,
     ) -> Result<Bytes> {
-        if self.size_bytes == 0 || fetch_offset >= self.next_offset || fetch_offset >= max_offset {
+        let Some(slice) =
+            self.locate_read_slice(fetch_offset, max_offset, max_bytes, allow_single_oversize)?
+        else {
             return Ok(Bytes::new());
-        }
-
-        let start_pos = self.offset_index.lookup(fetch_offset);
-        let mut reader = File::open(&self.log_path)?;
-        reader.seek(SeekFrom::Start(start_pos))?;
-
-        let mut out = BytesMut::new();
-        let mut pos = start_pos;
-        let mut header_prefix = [0u8; BATCH_PREFIX_SIZE];
-
-        while pos + BATCH_PREFIX_SIZE as u64 <= self.size_bytes {
-            reader.read_exact(&mut header_prefix)?;
-            let batch_base_offset =
-                i64::from_be_bytes(header_prefix[0..8].try_into().unwrap_or([0; 8]));
-            let batch_length =
-                i32::from_be_bytes(header_prefix[8..12].try_into().unwrap_or([0; 4]));
-            if batch_length < 0 {
-                return Err(StorageError::CorruptMessage(format!(
-                    "negative batch length {batch_length} at pos {pos}"
-                )));
-            }
-            let total_len = BATCH_PREFIX_SIZE + batch_length as usize;
-
-            // Stop if this batch begins at or past the visibility ceiling (HW or LSO).
-            if batch_base_offset >= max_offset {
-                break;
-            }
-
-            let mut frame = vec![0u8; total_len];
-            frame[..BATCH_PREFIX_SIZE].copy_from_slice(&header_prefix);
-            reader.read_exact(&mut frame[BATCH_PREFIX_SIZE..])?;
-            pos += total_len as u64;
-
-            let meta = parse_batch_v2_header(&frame, false)?;
-
-            // Skip batches completely preceding fetch_offset.
-            if meta.last_offset() < fetch_offset {
-                continue;
-            }
-
-            // Do not expose a batch that straddles above max_offset.
-            if meta.last_offset() >= max_offset {
-                break;
-            }
-
-            if !out.is_empty() && out.len() + total_len > max_bytes {
-                break;
-            }
-            if out.is_empty() && total_len > max_bytes && !allow_single_oversize {
-                break;
-            }
-
-            out.extend_from_slice(&frame);
-            if out.len() >= max_bytes {
-                break;
-            }
-        }
-
-        Ok(out.freeze())
+        };
+        slice.read_bytes()
     }
 
     /// Scan all batches in this segment (used by compaction and full inspection).
@@ -716,7 +896,7 @@ impl Segment {
         self.invalidate_checkpoint();
         if target_offset <= self.base_offset {
             self.file.set_len(0)?;
-            self.file.seek(SeekFrom::Start(0))?;
+            (&*self.file).seek(SeekFrom::Start(0))?;
             self.offset_index.clear()?;
             self.time_index.clear()?;
             self.size_bytes = 0;
@@ -724,6 +904,7 @@ impl Segment {
             self.max_timestamp = -1;
             self.max_timestamp_offset = self.base_offset;
             self.bytes_since_last_index = 0;
+            self.batch_spans = Some(Vec::new());
             return Ok(());
         }
 
@@ -732,6 +913,8 @@ impl Segment {
         let mut new_next = self.base_offset;
         let mut new_max_ts = -1i64;
         let mut new_max_ts_off = self.base_offset;
+        let mut spans = Vec::with_capacity(entries.len());
+        let mut spans_valid = true;
         for entry in entries {
             if entry.meta.base_offset >= target_offset {
                 break;
@@ -742,16 +925,29 @@ impl Segment {
                 new_max_ts = entry.meta.max_timestamp;
                 new_max_ts_off = entry.meta.last_offset();
             }
+            if spans_valid {
+                if let Ok(len_u32) = u32::try_from(entry.bytes.len()) {
+                    spans.push(BatchSpan {
+                        base_offset: entry.meta.base_offset,
+                        last_offset: entry.meta.last_offset(),
+                        position: entry.position,
+                        len: len_u32,
+                    });
+                } else {
+                    spans_valid = false;
+                }
+            }
         }
 
         self.file.set_len(keep_bytes)?;
-        self.file.seek(SeekFrom::End(0))?;
+        (&*self.file).seek(SeekFrom::End(0))?;
         self.offset_index.truncate_after_offset(new_next)?;
         self.time_index.truncate_after_offset(new_next)?;
         self.size_bytes = keep_bytes;
         self.next_offset = new_next;
         self.max_timestamp = new_max_ts;
         self.max_timestamp_offset = new_max_ts_off;
+        self.batch_spans = if spans_valid { Some(spans) } else { None };
         Ok(())
     }
 
@@ -890,13 +1086,67 @@ mod tests {
         seg2.append(&b0, &m0).unwrap();
         let valid_len = seg2.size_bytes;
         let (b_max, _) = make_patched_batch(i64::MAX, 2000);
-        seg2.file.seek(SeekFrom::End(0)).unwrap();
-        seg2.file.write_all(&b_max).unwrap();
+        (&*seg2.file).seek(SeekFrom::End(0)).unwrap();
+        (&*seg2.file).write_all(&b_max).unwrap();
         drop(seg2);
         let _succ2 = Segment::open(tmp2.path(), 1, 1, 2000).unwrap();
 
         let reopened2 = Segment::open(tmp2.path(), 0, 1, 3000).unwrap();
         assert_eq!(reopened2.size_bytes, valid_len);
         assert_eq!(reopened2.next_offset, 1);
+    }
+
+    #[test]
+    fn locate_read_slice_matches_fast_and_recovered_paths() {
+        let tmp = TempDir::new().unwrap();
+        let mut seg = Segment::open(tmp.path(), 0, 64, 1000).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..8 {
+            let (frame, meta) = make_patched_batch(i, 1000 + i);
+            expected.push(frame.clone());
+            seg.append(&frame, &meta).unwrap();
+        }
+        assert!(seg.batch_spans.is_some());
+        seg.flush().unwrap();
+
+        let single_len = expected[0].len();
+        // Fast path with batch_spans: partial window, oversize, and max_offset ceiling.
+        let s1 = seg
+            .locate_read_slice(2, 6, single_len * 2 + 10, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1.len, single_len * 2);
+        assert_eq!(s1.next_offset, 4);
+        assert_eq!(
+            s1.read_bytes().unwrap().as_ref(),
+            [expected[2].as_slice(), expected[3].as_slice()]
+                .concat()
+                .as_slice()
+        );
+
+        assert!(
+            seg.locate_read_slice(0, 8, single_len - 1, false)
+                .unwrap()
+                .is_none()
+        );
+        let oversize = seg
+            .locate_read_slice(0, 8, single_len - 1, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(oversize.len, single_len);
+        assert_eq!(oversize.next_offset, 1);
+
+        // Reopen via fast recovery checkpoint -> batch_spans is None; must return identical slices.
+        drop(seg);
+        let reopened = Segment::open(tmp.path(), 0, 64, 2000).unwrap();
+        assert!(reopened.batch_spans.is_none());
+        let s2 = reopened
+            .locate_read_slice(2, 6, single_len * 2 + 10, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s2.position, s1.position);
+        assert_eq!(s2.len, s1.len);
+        assert_eq!(s2.next_offset, s1.next_offset);
+        assert_eq!(s2.read_bytes().unwrap(), s1.read_bytes().unwrap());
     }
 }

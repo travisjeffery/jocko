@@ -18,6 +18,7 @@ pub use commit_log::{
 pub use config::{CleanupPolicy, CompressionConfig, LogConfig, TimestampTypeConfig};
 pub use error::{Result, StorageError};
 pub use producer_state::{AbortedTransaction, ActiveProducerInfo, EpochEntry};
+pub use segment::SegmentSlice;
 
 #[cfg(test)]
 mod tests {
