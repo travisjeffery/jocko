@@ -1,8 +1,9 @@
 use crate::broker::BrokerState;
 use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment, SingleFetchWirePlan};
-use crate::handlers::{ConnectionState, DispatchResult, dispatch_request};
+use crate::handlers::{ConnectionState, DispatchResult, dispatch_produce_group, dispatch_request};
 use bytes::{Buf, BytesMut};
 use jocko_security::{Principal, extract_peer_principal};
+use kafka_protocol::messages::ApiKey;
 use kafka_protocol::protocol::StrBytes;
 use std::future::Future;
 use std::sync::Arc;
@@ -15,10 +16,10 @@ use tokio_rustls::server::TlsStream;
 /// Maximum incoming Kafka wire frame size (128 MiB guard).
 const MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
 
-/// Initial per-connection read buffer capacity (absorbs pipelined Kafka requests in one read()).
-const READ_BUF_CAPACITY: usize = 128 * 1024;
+/// Initial per-connection read buffer capacity (absorbs an 8-frame 16 KiB Produce pipeline in one read()).
+const READ_BUF_CAPACITY: usize = 192 * 1024;
 /// Minimum spare capacity reserved before reading from the socket.
-const READ_BUF_MIN_SPARE: usize = 32 * 1024;
+const READ_BUF_MIN_SPARE: usize = 64 * 1024;
 /// Maximum number of pipelined replies coalesced into a single `write_all` when additional
 /// complete frames are already buffered in `read_buf`.
 const MAX_COALESCED_REPLIES: usize = 8;
@@ -344,6 +345,23 @@ fn has_complete_frame(buf: &BytesMut) -> bool {
     frame_len >= 0 && (frame_len as usize) <= MAX_FRAME_SIZE && buf.len() >= 4 + frame_len as usize
 }
 
+#[inline]
+fn is_produce_frame(frame: &[u8]) -> bool {
+    frame.len() >= 8 && i16::from_be_bytes([frame[0], frame[1]]) == ApiKey::Produce as i16
+}
+
+#[inline]
+fn next_complete_frame_is_produce(buf: &BytesMut) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    let frame_len = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    frame_len >= 8
+        && (frame_len as usize) <= MAX_FRAME_SIZE
+        && buf.len() >= 4 + frame_len as usize
+        && i16::from_be_bytes([buf[4], buf[5]]) == ApiKey::Produce as i16
+}
+
 async fn run_connection<S>(
     mut stream: S,
     broker: Arc<BrokerState>,
@@ -356,8 +374,12 @@ where
     let mut read_buf = BytesMut::with_capacity(READ_BUF_CAPACITY);
     let mut pending_out = BytesMut::with_capacity(1024);
     let mut fetch_hdr_buf = [0u8; 256];
+    let mut produce_frames: Vec<BytesMut> = Vec::with_capacity(MAX_COALESCED_REPLIES);
+    let mut group_results: Vec<jocko_storage::Result<jocko_storage::AppendResult>> =
+        Vec::with_capacity(MAX_COALESCED_REPLIES);
     let mut pending_replies = 0usize;
     let mut conn_metrics = broker.metrics.new_connection_metrics();
+    let requires_sasl = broker.config.security_protocol.requires_sasl();
     loop {
         if !pending_out.is_empty() && !has_complete_frame(&read_buf) {
             stream.write_framed(&pending_out).await?;
@@ -372,6 +394,56 @@ where
             }
             return Ok(());
         };
+
+        // Group-commit pipelined Produce frames already buffered in `read_buf`.
+        if !conn.sasl_bare_mode
+            && (!requires_sasl || conn.authenticated)
+            && is_produce_frame(&payload)
+            && next_complete_frame_is_produce(&read_buf)
+        {
+            produce_frames.clear();
+            produce_frames.push(payload);
+            while produce_frames.len() < MAX_COALESCED_REPLIES
+                && next_complete_frame_is_produce(&read_buf)
+            {
+                let frame_len =
+                    i32::from_be_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]])
+                        as usize;
+                read_buf.advance(4);
+                produce_frames.push(read_buf.split_to(frame_len));
+            }
+            let close_reply = match dispatch_produce_group(
+                &broker,
+                &mut conn,
+                &mut conn_metrics,
+                &mut pending_out,
+                &mut fetch_hdr_buf,
+                &mut produce_frames,
+                &mut group_results,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(client_host = %conn.client_host, "kafka dispatch error: {e}");
+                    return Err(e);
+                }
+            };
+            produce_frames.clear();
+            if let Some(reply) = close_reply {
+                if !pending_out.is_empty() {
+                    let _ = stream.write_framed(&pending_out).await;
+                }
+                let _ = stream.write_framed(&reply).await;
+                return Ok(());
+            }
+            if !pending_out.is_empty() {
+                stream.write_framed(&pending_out).await?;
+                pending_out.clear();
+                pending_replies = 0;
+            }
+            continue;
+        }
 
         let frame = match dispatch_request(
             &broker,

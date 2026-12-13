@@ -66,6 +66,26 @@ impl ConnectionMetrics {
     }
 
     #[inline]
+    pub fn record_produce_batch(
+        &mut self,
+        count: usize,
+        avg_duration_secs: f64,
+        records: u64,
+        bytes: u64,
+    ) {
+        self.produce_ok += count as u64;
+        self.produce_records += records;
+        self.produce_bytes += bytes;
+        for _ in 0..count {
+            self.produce_duration.observe(avg_duration_secs);
+        }
+        self.pending_hot += count as u32;
+        if self.pending_hot >= LOCAL_METRICS_FLUSH_BATCH {
+            self.flush();
+        }
+    }
+
+    #[inline]
     pub fn record_fetch(&mut self, ok: bool, duration_secs: f64, bytes: u64) {
         if ok {
             self.fetch_ok += 1;

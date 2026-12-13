@@ -7,7 +7,7 @@ use crate::index::{OffsetIndex, TimeIndex};
 use bytes::Bytes;
 use crc32c::crc32c;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -685,6 +685,65 @@ impl Segment {
         Ok(position)
     }
 
+    /// Append multiple validated, offset-patched RecordBatch v2 frames to this segment in a single
+    /// vectored `writev` syscall, updating indexes and spans only after the write completes.
+    pub fn append_vectored(&mut self, frames: &[(&[u8], &BatchMeta)]) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        if frames.len() == 1 {
+            self.append(frames[0].0, frames[0].1)?;
+            return Ok(());
+        }
+        self.invalidate_checkpoint();
+        let start_pos = self.size_bytes;
+        if !self.cursor_at_end {
+            (&*self.file).seek(SeekFrom::Start(start_pos))?;
+        }
+        self.cursor_at_end = false;
+        let mut slices = [IoSlice::new(&[]); 16];
+        let mut idx = 0usize;
+        while idx < frames.len() {
+            let chunk = (frames.len() - idx).min(slices.len());
+            for i in 0..chunk {
+                slices[i] = IoSlice::new(frames[idx + i].0);
+            }
+            write_all_vectored(&self.file, &mut slices[..chunk])?;
+            idx += chunk;
+        }
+        self.cursor_at_end = true;
+
+        for &(frame, meta) in frames {
+            let position = self.size_bytes;
+            if position == 0 || self.bytes_since_last_index >= self.index_interval_bytes {
+                self.offset_index.append(meta.base_offset, position)?;
+                self.time_index
+                    .maybe_append(meta.max_timestamp, meta.last_offset())?;
+                self.bytes_since_last_index = 0;
+            }
+            if let Some(spans) = &mut self.batch_spans {
+                if let Ok(len_u32) = u32::try_from(frame.len()) {
+                    spans.push(BatchSpan {
+                        base_offset: meta.base_offset,
+                        last_offset: meta.last_offset(),
+                        position,
+                        len: len_u32,
+                    });
+                } else {
+                    self.batch_spans = None;
+                }
+            }
+            self.size_bytes += frame.len() as u64;
+            self.bytes_since_last_index += frame.len() as u64;
+            self.next_offset = meta.next_offset();
+            if meta.max_timestamp > self.max_timestamp {
+                self.max_timestamp = meta.max_timestamp;
+                self.max_timestamp_offset = meta.last_offset();
+            }
+        }
+        Ok(())
+    }
+
     /// Locate a contiguous file range of complete RecordBatch v2 frames starting at the first batch
     /// whose `last_offset >= fetch_offset`, stopping before any batch reaching `max_offset`, and
     /// respecting `max_bytes` (with KIP-74 `allow_single_oversize` semantics).
@@ -1048,6 +1107,35 @@ impl Segment {
     pub fn log_path(&self) -> &Path {
         &self.log_path
     }
+}
+
+fn write_all_vectored(mut file: &File, mut bufs: &mut [IoSlice<'_>]) -> std::io::Result<()> {
+    while !bufs.is_empty() {
+        match file.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole vectored buffer",
+                ));
+            }
+            Ok(mut written) => {
+                let mut idx = 0;
+                while idx < bufs.len() && written >= bufs[idx].len() {
+                    written -= bufs[idx].len();
+                    idx += 1;
+                }
+                bufs = &mut bufs[idx..];
+                if !bufs.is_empty() && written > 0 {
+                    let rest = &bufs[0][written..];
+                    file.write_all(rest)?;
+                    bufs = &mut bufs[1..];
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

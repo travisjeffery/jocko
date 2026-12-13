@@ -1,6 +1,6 @@
 use crate::batch::{
-    BatchMeta, build_control_batch, decode_control_marker_details, parse_batch_v2_header,
-    patch_batch_v2, patch_batch_v2_in_place, split_and_normalize_batches,
+    BatchMeta, ValidatedBatchSpans, build_control_batch, decode_control_marker_details,
+    parse_batch_v2_header, patch_batch_v2, patch_batch_v2_in_place, split_and_normalize_batches,
     validate_batches_v2_in_place,
 };
 use crate::cleaner::{CleanupStats, run_delete_retention, run_log_compaction};
@@ -9,6 +9,7 @@ use crate::error::{Result, StorageError};
 use crate::producer_state::{AbortedTransaction, ActiveProducerInfo, ProducerStateStore};
 use crate::segment::{LOG_SUFFIX, Segment, SegmentSlice};
 use bytes::Bytes;
+use kafka_protocol::records::{NO_PRODUCER_ID, NO_SEQUENCE};
 use parking_lot::RwLock;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -431,7 +432,637 @@ impl PartitionLog {
         })
     }
 
-    /// Append client-produced RecordBatch(es) as the partition leader.
+    /// Group-commit vectored append for multiple pipelined Produce requests targeting the same
+    /// partition. Validates CRC32C outside the partition lock, acquires `self.inner.write()` once
+    /// per chunk of up to 8 requests, patches headers in place, and writes contiguous eligible
+    /// frames in a single `writev` syscall while preserving exact per-request idempotency,
+    /// error isolation, segment rolling, and flush durability.
+    pub fn append_client_batches_group_mut(
+        &self,
+        items: &mut [&mut [u8]],
+        leader_epoch: i32,
+        advance_hw: bool,
+        results: &mut Vec<Result<AppendResult>>,
+    ) {
+        const GROUP_CHUNK: usize = 8;
+
+        results.clear();
+        results.reserve(items.len());
+        if items.is_empty() {
+            return;
+        }
+
+        for chunk in items.chunks_mut(GROUP_CHUNK) {
+            self.append_group_chunk_mut(chunk, leader_epoch, advance_hw, results);
+        }
+    }
+
+    fn append_group_chunk_mut(
+        &self,
+        chunk: &mut [&mut [u8]],
+        leader_epoch: i32,
+        advance_hw: bool,
+        results: &mut Vec<Result<AppendResult>>,
+    ) {
+        const MAX_CHUNK: usize = 8;
+        debug_assert!(chunk.len() <= MAX_CHUNK);
+
+        let now = now_epoch_ms();
+        let snap_max_bytes = self.max_message_bytes.load(Ordering::Acquire);
+        let snap_compression =
+            CompressionConfig::from_u8(self.compression_type.load(Ordering::Acquire));
+
+        // 1. Validate CRC32C and parse RecordBatch v2 headers outside the partition write lock.
+        let mut pre_validated: [Option<Result<Option<ValidatedBatchSpans>>>; MAX_CHUNK] =
+            std::array::from_fn(|_| None);
+        for (i, raw) in chunk.iter().enumerate() {
+            pre_validated[i] = Some(if raw.len() > snap_max_bytes {
+                Err(StorageError::MessageTooLarge {
+                    size: raw.len(),
+                    max: snap_max_bytes,
+                })
+            } else {
+                validate_batches_v2_in_place(raw, snap_compression)
+            });
+        }
+
+        // 2. Acquire partition write lock once for the entire chunk.
+        let mut g = self.inner.write();
+        if g.config.max_message_bytes != snap_max_bytes
+            || g.config.compression_type != snap_compression
+        {
+            for (i, raw) in chunk.iter().enumerate() {
+                pre_validated[i] = Some(if raw.len() > g.config.max_message_bytes {
+                    Err(StorageError::MessageTooLarge {
+                        size: raw.len(),
+                        max: g.config.max_message_bytes,
+                    })
+                } else {
+                    validate_batches_v2_in_place(raw, g.config.compression_type)
+                });
+            }
+        }
+
+        let base_res_idx = results.len();
+        let mut any_written = false;
+
+        struct PendingEntry {
+            chunk_idx: usize,
+            res_idx: usize,
+            start: usize,
+            end: usize,
+            meta: BatchMeta,
+        }
+        let mut pending: [Option<PendingEntry>; MAX_CHUNK] = std::array::from_fn(|_| None);
+        let mut pending_len = 0usize;
+        let mut pending_bytes = 0u64;
+        let mut pending_unflushed = 0u64;
+        let mut running_next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+
+        let flush_pending = |pending: &mut [Option<PendingEntry>; MAX_CHUNK],
+                             pending_len: &mut usize,
+                             pending_bytes: &mut u64,
+                             pending_unflushed: &mut u64,
+                             chunk: &[&mut [u8]],
+                             g: &mut PartitionLogInner,
+                             results: &mut [Result<AppendResult>],
+                             any_written: &mut bool| {
+            let count = *pending_len;
+            if count == 0 {
+                return;
+            }
+            let mut slices: [(&[u8], &BatchMeta); MAX_CHUNK] =
+                std::array::from_fn(|_| (&[][..], &pending[0].as_ref().expect("non-empty").meta));
+            for slot in 0..count {
+                let entry = pending[slot].as_ref().expect("pending slot populated");
+                slices[slot] = (&chunk[entry.chunk_idx][entry.start..entry.end], &entry.meta);
+            }
+            let write_res = match g.segments.last_mut() {
+                Some(active) => active.append_vectored(&slices[..count]),
+                None => Err(StorageError::Io(std::io::Error::other("no active segment"))),
+            };
+            match write_res {
+                Ok(()) => {
+                    *any_written = true;
+                    for slot in pending.iter_mut().take(count) {
+                        let entry = slot.take().expect("pending slot populated");
+                        let meta = &entry.meta;
+                        g.producer_state
+                            .assign_leader_epoch(leader_epoch, meta.base_offset);
+                        g.producer_state.record_data_batch(
+                            meta.producer_id,
+                            meta.producer_epoch,
+                            meta.base_sequence,
+                            meta.last_sequence(),
+                            meta.base_offset,
+                            meta.last_offset(),
+                            meta.max_timestamp,
+                            meta.is_transactional(),
+                        );
+                        g.unflushed_messages += meta.records_count.max(1) as u64;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for slot in pending.iter_mut().take(count) {
+                        let entry = slot.take().expect("pending slot populated");
+                        results[entry.res_idx] =
+                            Err(StorageError::Io(std::io::Error::other(msg.clone())));
+                    }
+                }
+            }
+            *pending_len = 0;
+            *pending_bytes = 0;
+            *pending_unflushed = 0;
+        };
+
+        let ts_type = g.config.message_timestamp_type;
+        let flush_messages = g.config.flush_messages;
+        let flush_ms = g.config.flush_ms;
+        let segment_bytes = g.config.segment_bytes;
+        let segment_ms = g.config.segment_ms;
+
+        for i in 0..chunk.len() {
+            let validated = match pre_validated[i].take().expect("pre_validated populated") {
+                Ok(v) => v,
+                Err(e) => {
+                    results.push(Err(e));
+                    continue;
+                }
+            };
+
+            match validated {
+                Some(ValidatedBatchSpans::Single(mut span)) => {
+                    let frame_len = (span.end - span.start) as u64;
+                    let rec_cnt = span.meta.records_count.max(1) as u64;
+
+                    // Flush queued slices before rolling a segment or crossing an explicit flush policy.
+                    let would_roll = if let Some(active) = g.segments.last() {
+                        let projected = active.size_bytes + pending_bytes;
+                        projected > 0
+                            && (projected + frame_len > segment_bytes
+                                || (segment_ms > 0
+                                    && now.saturating_sub(active.created_ms) >= segment_ms))
+                    } else {
+                        true
+                    };
+                    let would_flush = g.unflushed_messages + pending_unflushed + rec_cnt
+                        >= flush_messages
+                        || (flush_ms >= 0 && now.saturating_sub(g.last_flush_ms) >= flush_ms);
+
+                    if pending_len > 0 && (would_roll || would_flush) {
+                        flush_pending(
+                            &mut pending,
+                            &mut pending_len,
+                            &mut pending_bytes,
+                            &mut pending_unflushed,
+                            chunk,
+                            &mut g,
+                            results,
+                            &mut any_written,
+                        );
+                        running_next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                    }
+
+                    // Validate idempotent sequence/epoch against pending uncommitted frames or committed state.
+                    if span.meta.producer_id != NO_PRODUCER_ID
+                        && span.meta.base_sequence != NO_SEQUENCE
+                    {
+                        let mut matched_pending = false;
+                        let mut need_flush_before_validate = false;
+                        for slot in (0..pending_len).rev() {
+                            let prev = &pending[slot].as_ref().expect("pending slot").meta;
+                            if prev.producer_id == span.meta.producer_id {
+                                matched_pending = true;
+                                if span.meta.producer_epoch == prev.producer_epoch
+                                    && span.meta.base_sequence
+                                        == ProducerStateStore::next_sequence(prev.last_sequence())
+                                {
+                                    // Valid in-order pipelined continuation for this PID.
+                                } else {
+                                    need_flush_before_validate = true;
+                                }
+                                break;
+                            }
+                        }
+                        if need_flush_before_validate {
+                            flush_pending(
+                                &mut pending,
+                                &mut pending_len,
+                                &mut pending_bytes,
+                                &mut pending_unflushed,
+                                chunk,
+                                &mut g,
+                                results,
+                                &mut any_written,
+                            );
+                            running_next_offset =
+                                g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                            matched_pending = false;
+                        }
+                        if !matched_pending {
+                            match g.producer_state.validate_append(
+                                span.meta.producer_id,
+                                span.meta.producer_epoch,
+                                span.meta.base_sequence,
+                                span.meta.last_sequence(),
+                            ) {
+                                Ok(()) => {}
+                                Err(StorageError::DuplicateSequenceNumber {
+                                    base_offset,
+                                    last_offset,
+                                    timestamp,
+                                }) => {
+                                    results.push(Ok(AppendResult {
+                                        base_offset,
+                                        last_offset,
+                                        log_append_time: timestamp,
+                                        log_start_offset: g.log_start_offset,
+                                        record_count: (last_offset - base_offset + 1) as i32,
+                                        duplicate: true,
+                                    }));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    results.push(Err(e));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    // If we have an explicit flush trigger or needed a roll, handle this single item directly.
+                    if pending_len == 0 && (would_roll || would_flush) {
+                        if let Err(e) = Self::maybe_roll_segment(&mut g, frame_len, now) {
+                            results.push(Err(e));
+                            continue;
+                        }
+                        let base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                        g.producer_state
+                            .assign_leader_epoch(leader_epoch, base_offset);
+                        let frame = &mut chunk[i][span.start..span.end];
+                        let append_ts = patch_batch_v2_in_place(
+                            frame,
+                            &mut span.meta,
+                            base_offset,
+                            leader_epoch,
+                            ts_type,
+                            now,
+                        );
+                        match Self::append_frame_locked(&mut g, frame, &span.meta, now) {
+                            Ok(flushed) => {
+                                any_written = true;
+                                g.producer_state.record_data_batch(
+                                    span.meta.producer_id,
+                                    span.meta.producer_epoch,
+                                    span.meta.base_sequence,
+                                    span.meta.last_sequence(),
+                                    span.meta.base_offset,
+                                    span.meta.last_offset(),
+                                    span.meta.max_timestamp,
+                                    span.meta.is_transactional(),
+                                );
+                                if flushed {
+                                    let dir = g.dir.clone();
+                                    if let Err(e) =
+                                        g.producer_state.persist_at(&dir, span.meta.next_offset())
+                                    {
+                                        results.push(Err(e));
+                                        running_next_offset =
+                                            g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                                        continue;
+                                    }
+                                }
+                                let record_count =
+                                    span.meta.records_count.max(span.meta.last_offset_delta + 1);
+                                running_next_offset = span.meta.next_offset();
+                                results.push(Ok(AppendResult {
+                                    base_offset,
+                                    last_offset: span.meta.last_offset(),
+                                    log_append_time: append_ts,
+                                    log_start_offset: g.log_start_offset,
+                                    record_count,
+                                    duplicate: false,
+                                }));
+                            }
+                            Err(e) => {
+                                results.push(Err(e));
+                                running_next_offset =
+                                    g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Queue into vectored writev group.
+                    let base_offset = running_next_offset;
+                    let frame = &mut chunk[i][span.start..span.end];
+                    let append_ts = patch_batch_v2_in_place(
+                        frame,
+                        &mut span.meta,
+                        base_offset,
+                        leader_epoch,
+                        ts_type,
+                        now,
+                    );
+                    let last_offset = span.meta.last_offset();
+                    let record_count = span.meta.records_count.max(span.meta.last_offset_delta + 1);
+                    running_next_offset = span.meta.next_offset();
+
+                    let res_idx = results.len();
+                    results.push(Ok(AppendResult {
+                        base_offset,
+                        last_offset,
+                        log_append_time: append_ts,
+                        log_start_offset: g.log_start_offset,
+                        record_count,
+                        duplicate: false,
+                    }));
+                    pending[pending_len] = Some(PendingEntry {
+                        chunk_idx: i,
+                        res_idx,
+                        start: span.start,
+                        end: span.end,
+                        meta: span.meta,
+                    });
+                    pending_len += 1;
+                    pending_bytes += frame_len;
+                    pending_unflushed += rec_cnt;
+                }
+                Some(ValidatedBatchSpans::Empty) => {
+                    let leo = running_next_offset;
+                    results.push(Ok(AppendResult {
+                        base_offset: leo,
+                        last_offset: leo - 1,
+                        log_append_time: -1,
+                        log_start_offset: g.log_start_offset,
+                        record_count: 0,
+                        duplicate: false,
+                    }));
+                }
+                Some(ValidatedBatchSpans::Many(mut spans)) => {
+                    flush_pending(
+                        &mut pending,
+                        &mut pending_len,
+                        &mut pending_bytes,
+                        &mut pending_unflushed,
+                        chunk,
+                        &mut g,
+                        results,
+                        &mut any_written,
+                    );
+                    let res = Self::append_validated_spans_locked(
+                        &mut g,
+                        chunk[i],
+                        &mut spans,
+                        leader_epoch,
+                        now,
+                    );
+                    if let Ok(ref r) = res
+                        && !r.duplicate
+                        && r.record_count > 0
+                    {
+                        any_written = true;
+                    }
+                    results.push(res);
+                    running_next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                }
+                None => {
+                    flush_pending(
+                        &mut pending,
+                        &mut pending_len,
+                        &mut pending_bytes,
+                        &mut pending_unflushed,
+                        chunk,
+                        &mut g,
+                        results,
+                        &mut any_written,
+                    );
+                    let frames_res =
+                        split_and_normalize_batches(chunk[i], g.config.compression_type);
+                    let res = match frames_res {
+                        Ok(frames) => Self::append_owned_frames_in_place_locked(
+                            &mut g,
+                            frames,
+                            leader_epoch,
+                            now,
+                        ),
+                        Err(e) => Err(e),
+                    };
+                    if let Ok(ref r) = res
+                        && !r.duplicate
+                        && r.record_count > 0
+                    {
+                        any_written = true;
+                    }
+                    results.push(res);
+                    running_next_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+                }
+            }
+        }
+
+        flush_pending(
+            &mut pending,
+            &mut pending_len,
+            &mut pending_bytes,
+            &mut pending_unflushed,
+            chunk,
+            &mut g,
+            results,
+            &mut any_written,
+        );
+
+        let _ = base_res_idx;
+        if any_written && advance_hw {
+            g.high_watermark = g
+                .segments
+                .last()
+                .map(|s| s.next_offset)
+                .unwrap_or(g.log_start_offset);
+        }
+        drop(g);
+        if any_written {
+            self.append_notify.notify_waiters();
+        }
+    }
+
+    fn append_validated_spans_locked(
+        g: &mut PartitionLogInner,
+        raw_records: &mut [u8],
+        spans: &mut [crate::batch::ValidatedBatchSpan],
+        leader_epoch: i32,
+        now: i64,
+    ) -> Result<AppendResult> {
+        for span in spans.iter() {
+            let meta = &span.meta;
+            match g.producer_state.validate_append(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+            ) {
+                Ok(()) => {}
+                Err(StorageError::DuplicateSequenceNumber {
+                    base_offset,
+                    last_offset,
+                    timestamp,
+                }) => {
+                    return Ok(AppendResult {
+                        base_offset,
+                        last_offset,
+                        log_append_time: timestamp,
+                        log_start_offset: g.log_start_offset,
+                        record_count: (last_offset - base_offset + 1) as i32,
+                        duplicate: true,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.producer_state
+            .assign_leader_epoch(leader_epoch, first_base_offset);
+
+        let mut last_offset = first_base_offset;
+        let mut log_append_time = -1i64;
+        let mut total_records = 0i32;
+        let ts_type = g.config.message_timestamp_type;
+
+        for span in spans.iter_mut() {
+            let frame = &mut raw_records[span.start..span.end];
+            Self::maybe_roll_segment(g, frame.len() as u64, now)?;
+            let base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            let append_ts = patch_batch_v2_in_place(
+                frame,
+                &mut span.meta,
+                base_offset,
+                leader_epoch,
+                ts_type,
+                now,
+            );
+            if append_ts >= 0 {
+                log_append_time = append_ts;
+            }
+            let meta = &span.meta;
+            let flushed = Self::append_frame_locked(g, frame, meta, now)?;
+            g.producer_state.record_data_batch(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+                meta.base_offset,
+                meta.last_offset(),
+                meta.max_timestamp,
+                meta.is_transactional(),
+            );
+            if flushed {
+                let dir = g.dir.clone();
+                g.producer_state.persist_at(&dir, meta.next_offset())?;
+            }
+            last_offset = meta.last_offset();
+            total_records += meta.records_count.max(meta.last_offset_delta + 1);
+        }
+
+        Ok(AppendResult {
+            base_offset: first_base_offset,
+            last_offset,
+            log_append_time,
+            log_start_offset: g.log_start_offset,
+            record_count: total_records,
+            duplicate: false,
+        })
+    }
+
+    fn append_owned_frames_in_place_locked(
+        g: &mut PartitionLogInner,
+        mut frames: Vec<Vec<u8>>,
+        leader_epoch: i32,
+        now: i64,
+    ) -> Result<AppendResult> {
+        if frames.is_empty() {
+            let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            return Ok(AppendResult {
+                base_offset: leo,
+                last_offset: leo - 1,
+                log_append_time: -1,
+                log_start_offset: g.log_start_offset,
+                record_count: 0,
+                duplicate: false,
+            });
+        }
+
+        for frame in &frames {
+            let meta = parse_batch_v2_header(frame, false)?;
+            match g.producer_state.validate_append(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+            ) {
+                Ok(()) => {}
+                Err(StorageError::DuplicateSequenceNumber {
+                    base_offset,
+                    last_offset,
+                    timestamp,
+                }) => {
+                    return Ok(AppendResult {
+                        base_offset,
+                        last_offset,
+                        log_append_time: timestamp,
+                        log_start_offset: g.log_start_offset,
+                        record_count: (last_offset - base_offset + 1) as i32,
+                        duplicate: true,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.producer_state
+            .assign_leader_epoch(leader_epoch, first_base_offset);
+
+        let mut last_offset = first_base_offset;
+        let mut log_append_time = -1i64;
+        let mut total_records = 0i32;
+        let ts_type = g.config.message_timestamp_type;
+
+        for frame in &mut frames {
+            Self::maybe_roll_segment(g, frame.len() as u64, now)?;
+            let base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            let (meta, append_ts) = patch_batch_v2(frame, base_offset, leader_epoch, ts_type, now)?;
+            if append_ts >= 0 {
+                log_append_time = append_ts;
+            }
+            let flushed = Self::append_frame_locked(g, frame, &meta, now)?;
+            g.producer_state.record_data_batch(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+                meta.base_offset,
+                meta.last_offset(),
+                meta.max_timestamp,
+                meta.is_transactional(),
+            );
+            if flushed {
+                let dir = g.dir.clone();
+                g.producer_state.persist_at(&dir, meta.next_offset())?;
+            }
+            last_offset = meta.last_offset();
+            total_records += meta.records_count.max(meta.last_offset_delta + 1);
+        }
+
+        Ok(AppendResult {
+            base_offset: first_base_offset,
+            last_offset,
+            log_append_time,
+            log_start_offset: g.log_start_offset,
+            record_count: total_records,
+            duplicate: false,
+        })
+    }
     ///
     /// If `advance_hw` is true (e.g., RF=1 / single-broker ISR), high watermark immediately
     /// advances to the new LEO. For RF>1 replicated partitions, pass `advance_hw = false` and

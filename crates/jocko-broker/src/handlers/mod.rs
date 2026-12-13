@@ -189,6 +189,58 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
     Ok(out.freeze())
 }
 
+/// Dispatch a burst of pipelined `Produce` frames already buffered on a connection, using
+/// single-lock vectored `writev` group commit for consecutive frames targeting the same
+/// single-ISR partition and falling back cleanly to `dispatch_request` for any remaining frames.
+pub async fn dispatch_produce_group(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    conn_metrics: &mut ConnectionMetrics,
+    pending_out: &mut BytesMut,
+    fetch_hdr_buf: &mut [u8; 256],
+    frames: &mut [BytesMut],
+    group_results: &mut Vec<jocko_storage::Result<jocko_storage::AppendResult>>,
+) -> anyhow::Result<Option<Bytes>> {
+    let mut idx = 0usize;
+    while idx < frames.len() {
+        if frames.len() - idx >= 2 {
+            let started = Instant::now();
+            if let Some((handled, records, bytes)) = messaging::try_handle_produce_group_mut(
+                broker,
+                conn,
+                &mut frames[idx..],
+                pending_out,
+                group_results,
+            )? {
+                let avg_secs = started.elapsed().as_secs_f64() / handled as f64;
+                conn_metrics.record_produce_batch(handled, avg_secs, records, bytes);
+                idx += handled;
+                continue;
+            }
+        }
+        let payload = std::mem::take(&mut frames[idx]);
+        match dispatch_request(
+            broker,
+            conn,
+            conn_metrics,
+            pending_out,
+            fetch_hdr_buf,
+            payload,
+        )
+        .await?
+        {
+            DispatchResult::Reply(reply) => pending_out.extend_from_slice(&reply),
+            DispatchResult::ReplyInPendingOut | DispatchResult::NoReply => {}
+            DispatchResult::CloseWithReply(reply) => return Ok(Some(reply)),
+            DispatchResult::FetchPlan(_) | DispatchResult::FetchFast(_) => {
+                anyhow::bail!("unexpected Fetch result inside Produce group dispatch");
+            }
+        }
+        idx += 1;
+    }
+    Ok(None)
+}
+
 /// Decode and dispatch a single framed Kafka request payload.
 pub async fn dispatch_request(
     broker: &Arc<BrokerState>,

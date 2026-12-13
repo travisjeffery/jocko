@@ -723,4 +723,91 @@ mod tests {
             .unwrap();
         assert_eq!(p202.coordinator_epoch, 7);
     }
+
+    #[test]
+    fn group_commit_vectored_append_preserves_idempotency_errors_and_rolls() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LogConfig {
+            segment_bytes: 220, // Force segment roll mid-group.
+            ..LogConfig::default()
+        };
+        let log = PartitionLog::open(tmp.path(), cfg).unwrap();
+
+        let mut b0 =
+            make_idempotent_batch(55, 0, 0, false, &[(b"k0", Some(b"val-0"))], 1000).to_vec();
+        let mut b1 =
+            make_idempotent_batch(55, 0, 1, false, &[(b"k1", Some(b"val-1"))], 1001).to_vec();
+        let mut b1_dup =
+            make_idempotent_batch(55, 0, 1, false, &[(b"k1", Some(b"val-1"))], 1001).to_vec();
+        let mut b_corrupt =
+            make_idempotent_batch(55, 0, 2, false, &[(b"kc", Some(b"bad"))], 1002).to_vec();
+        *b_corrupt.last_mut().unwrap() ^= 0xFF;
+        let mut b_gap =
+            make_idempotent_batch(55, 0, 9, false, &[(b"kg", Some(b"gap"))], 1003).to_vec();
+        let mut b2 =
+            make_idempotent_batch(55, 0, 2, false, &[(b"k2", Some(b"val-2"))], 1004).to_vec();
+        let mut b3 =
+            make_idempotent_batch(55, 0, 3, false, &[(b"k3", Some(b"val-3"))], 1005).to_vec();
+        let mut b4 =
+            make_idempotent_batch(55, 0, 4, false, &[(b"k4", Some(b"val-4"))], 1006).to_vec();
+
+        let mut items: Vec<&mut [u8]> = vec![
+            &mut b0,
+            &mut b1,
+            &mut b1_dup,
+            &mut b_corrupt,
+            &mut b_gap,
+            &mut b2,
+            &mut b3,
+            &mut b4,
+        ];
+        let mut results = Vec::new();
+        log.append_client_batches_group_mut(&mut items, 1, true, &mut results);
+        assert_eq!(results.len(), 8);
+
+        let r0 = results[0].as_ref().unwrap();
+        assert_eq!((r0.base_offset, r0.duplicate), (0, false));
+        let r1 = results[1].as_ref().unwrap();
+        assert_eq!((r1.base_offset, r1.duplicate), (1, false));
+        let r1d = results[2].as_ref().unwrap();
+        assert_eq!((r1d.base_offset, r1d.duplicate), (1, true));
+        assert!(matches!(results[3], Err(StorageError::CorruptMessage(_))));
+        assert!(matches!(
+            results[4],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 2,
+                actual: 9
+            })
+        ));
+        let r2 = results[5].as_ref().unwrap();
+        assert_eq!((r2.base_offset, r2.duplicate), (2, false));
+        let r3 = results[6].as_ref().unwrap();
+        assert_eq!((r3.base_offset, r3.duplicate), (3, false));
+        let r4 = results[7].as_ref().unwrap();
+        assert_eq!((r4.base_offset, r4.duplicate), (4, false));
+
+        assert!(log.segment_count() >= 2, "expected segment roll mid-group");
+        assert_eq!(log.log_end_offset(), 5);
+        assert_eq!(log.high_watermark(), 5);
+
+        let read = log
+            .read(0, 1024 * 1024, IsolationLevel::ReadUncommitted, false, true)
+            .unwrap();
+        let mut cur = read.records;
+        let decoded = RecordBatchDecoder::decode_all(&mut cur).unwrap();
+        let values: Vec<&[u8]> = decoded
+            .iter()
+            .flat_map(|b| b.records.iter().filter_map(|r| r.value.as_deref()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                b"val-0".as_slice(),
+                b"val-1".as_slice(),
+                b"val-2".as_slice(),
+                b"val-3".as_slice(),
+                b"val-4".as_slice(),
+            ]
+        );
+    }
 }

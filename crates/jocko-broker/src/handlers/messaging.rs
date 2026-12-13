@@ -1630,6 +1630,255 @@ async fn handle_produce_single_mut(
     })
 }
 
+/// Group-commit fast path for a burst of 2..=8 pipelined single-partition `Produce` frames
+/// already buffered in the connection's read buffer.
+///
+/// Validates CRC32C outside the partition lock, acquires the partition write lock once, writes
+/// all contiguous eligible frames in a single `writev` syscall, and appends all framed
+/// `ProduceResponse`s directly to `pending_out`.
+///
+/// Returns `Ok(Some((handled_count, total_records, total_bytes)))` when at least 2 leading frames
+/// matched the same single-ISR local leader partition; returns `Ok(None)` without side effects
+/// so the caller processes frames individually via `dispatch_request`.
+pub fn try_handle_produce_group_mut(
+    broker: &Arc<BrokerState>,
+    conn: &mut ConnectionState,
+    frames: &mut [BytesMut],
+    pending_out: &mut BytesMut,
+    group_results: &mut Vec<jocko_storage::Result<jocko_storage::AppendResult>>,
+) -> anyhow::Result<Option<(usize, u64, u64)>> {
+    const MAX_GROUP: usize = 8;
+
+    let limit = frames.len().min(MAX_GROUP);
+    if limit < 2 {
+        return Ok(None);
+    }
+
+    let first_buf = &frames[0];
+    if first_buf.len() < 8 {
+        return Ok(None);
+    }
+    let api_version = i16::from_be_bytes([first_buf[2], first_buf[3]]);
+    if !(3..=13).contains(&api_version) {
+        return Ok(None);
+    }
+    let req_header_ver =
+        kafka_protocol::messages::ApiKey::Produce.request_header_version(api_version);
+    let ParsedProduce::Single(first) = parse_produce_frame(first_buf, api_version, req_header_ver)?
+    else {
+        return Ok(None);
+    };
+
+    conn.ensure_metadata(broker);
+    let meta = &conn
+        .cached_meta
+        .as_ref()
+        .expect("cached_meta initialized by ensure_metadata")
+        .1;
+    // Keep quota enforcement on the normal path when client quotas are configured.
+    if !meta.client_quotas.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ref txn_range) = first.transactional_id {
+        let txn_id = std::str::from_utf8(&first_buf[txn_range.clone()])?;
+        if !broker.authorize(
+            &conn.principal,
+            &conn.client_host,
+            ResourceType::TransactionalId,
+            txn_id,
+            AclOperation::Write,
+        ) {
+            return Ok(None);
+        }
+    }
+
+    let first_raw_name = if first.topic_name.is_empty() {
+        ""
+    } else {
+        std::str::from_utf8(&first_buf[first.topic_name.clone()])?
+    };
+    let Some(tmeta) = (if !first_raw_name.is_empty() {
+        meta.topics.get(first_raw_name)
+    } else if !first.topic_id.is_nil() {
+        meta.topic_by_id(&first.topic_id)
+    } else {
+        None
+    }) else {
+        return Ok(None);
+    };
+
+    let topic_name = tmeta.name.as_str();
+    let topic_id = tmeta.topic_id;
+    if !broker.authorize(
+        &conn.principal,
+        &conn.client_host,
+        ResourceType::Topic,
+        topic_name,
+        AclOperation::Write,
+    ) {
+        return Ok(None);
+    }
+
+    let Some(pmeta) = tmeta.partitions.get(&first.partition_index) else {
+        return Ok(None);
+    };
+    if pmeta.leader != broker.config.broker_id || pmeta.isr.len() > 1 {
+        return Ok(None);
+    }
+    let min_insync_replicas = if tmeta.configs.is_empty() {
+        broker.config.default_log_config.min_insync_replicas
+    } else {
+        tmeta
+            .configs
+            .get("min.insync.replicas")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(broker.config.default_log_config.min_insync_replicas)
+    };
+    if first.acks == -1 && (pmeta.isr.len() as i32) < min_insync_replicas {
+        return Ok(None);
+    }
+
+    #[derive(Clone, Default)]
+    struct SlotMeta {
+        correlation_id: i32,
+        acks: i16,
+        records: Range<usize>,
+    }
+
+    let mut slots: [SlotMeta; MAX_GROUP] = std::array::from_fn(|_| SlotMeta::default());
+    slots[0] = SlotMeta {
+        correlation_id: first.correlation_id,
+        acks: first.acks,
+        records: first.records.unwrap_or(0..0),
+    };
+
+    let target_partition = first.partition_index;
+    let first_name_bytes = topic_name.as_bytes();
+    let mut count = 1usize;
+
+    for frame in &frames[1..limit] {
+        if frame.len() < 8 {
+            break;
+        }
+        let ver = i16::from_be_bytes([frame[2], frame[3]]);
+        if ver != api_version {
+            break;
+        }
+        let Ok(ParsedProduce::Single(p)) = parse_produce_frame(frame, api_version, req_header_ver)
+        else {
+            break;
+        };
+        if p.partition_index != target_partition {
+            break;
+        }
+        if p.acks == -1 && (pmeta.isr.len() as i32) < min_insync_replicas {
+            break;
+        }
+        let same_topic = if api_version <= 12 {
+            !p.topic_name.is_empty() && &frame[p.topic_name.clone()] == first_name_bytes
+        } else {
+            p.topic_id == topic_id
+        };
+        if !same_topic {
+            break;
+        }
+        if let Some(ref txn_range) = p.transactional_id {
+            let Ok(txn_id) = std::str::from_utf8(&frame[txn_range.clone()]) else {
+                break;
+            };
+            if !broker.authorize(
+                &conn.principal,
+                &conn.client_host,
+                ResourceType::TransactionalId,
+                txn_id,
+                AclOperation::Write,
+            ) {
+                break;
+            }
+        }
+        slots[count] = SlotMeta {
+            correlation_id: p.correlation_id,
+            acks: p.acks,
+            records: p.records.unwrap_or(0..0),
+        };
+        count += 1;
+    }
+
+    if count < 2 {
+        return Ok(None);
+    }
+
+    let Ok(log) = conn
+        .cached_logs
+        .get_or_open(broker, topic_name, target_partition)
+    else {
+        return Ok(None);
+    };
+
+    let mut total_bytes = 0u64;
+    let mut items: [&mut [u8]; MAX_GROUP] = std::array::from_fn(|_| &mut [][..]);
+    for (slot_idx, (frame, slot)) in frames[..count]
+        .iter_mut()
+        .zip(slots[..count].iter())
+        .enumerate()
+    {
+        total_bytes += slot.records.len() as u64;
+        if !slot.records.is_empty() {
+            items[slot_idx] = &mut frame[slot.records.clone()];
+        }
+    }
+
+    log.append_client_batches_group_mut(
+        &mut items[..count],
+        pmeta.leader_epoch,
+        true,
+        group_results,
+    );
+
+    let mut total_records = 0u64;
+    for (slot, res) in slots[..count].iter().zip(group_results.iter()) {
+        match res {
+            Ok(r) => {
+                total_records += r.record_count.max(0) as u64;
+                if slot.acks != 0 {
+                    append_single_produce_response(
+                        pending_out,
+                        api_version,
+                        slot.correlation_id,
+                        topic_name,
+                        topic_id,
+                        target_partition,
+                        0,
+                        r.base_offset,
+                        r.log_append_time,
+                        r.log_start_offset,
+                        0,
+                    )?;
+                }
+            }
+            Err(e) => {
+                if slot.acks != 0 {
+                    append_single_produce_response(
+                        pending_out,
+                        api_version,
+                        slot.correlation_id,
+                        topic_name,
+                        topic_id,
+                        target_partition,
+                        e.to_kafka_error().code(),
+                        -1,
+                        -1,
+                        -1,
+                        0,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(Some((count, total_records, total_bytes)))
+}
+
 pub async fn handle_produce(
     broker: &Arc<BrokerState>,
     ctx: &RequestContext,
