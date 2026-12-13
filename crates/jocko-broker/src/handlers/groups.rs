@@ -135,8 +135,8 @@ pub async fn handle_join_group(
             group_id: gid.clone(),
             member_id: req.member_id.as_str().to_string(),
             group_instance_id: req.group_instance_id.map(|s| s.as_str().to_string()),
-            client_id: ctx.client_id.clone(),
-            client_host: ctx.client_host.clone(),
+            client_id: ctx.client_id.as_str().to_string(),
+            client_host: ctx.client_host.as_str().to_string(),
             protocol_type: req.protocol_type.as_str().to_string(),
             protocols,
             session_timeout_ms: req.session_timeout_ms,
@@ -1013,8 +1013,8 @@ pub async fn handle_consumer_group_heartbeat(
             member_epoch: req.member_epoch,
             instance_id: req.instance_id.map(|s| s.as_str().to_string()),
             rack_id: req.rack_id.map(|s| s.as_str().to_string()),
-            client_id: ctx.client_id.clone(),
-            client_host: ctx.client_host.clone(),
+            client_id: ctx.client_id.as_str().to_string(),
+            client_host: ctx.client_host.as_str().to_string(),
             rebalance_timeout_ms: req.rebalance_timeout_ms,
             subscribed_topic_names: req
                 .subscribed_topic_names

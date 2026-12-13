@@ -3,6 +3,7 @@ use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment};
 use crate::handlers::{ConnectionState, DispatchResult, dispatch_request};
 use bytes::{Buf, Bytes, BytesMut};
 use jocko_security::{Principal, extract_peer_principal};
+use kafka_protocol::protocol::StrBytes;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -200,7 +201,7 @@ pub async fn serve_kafka_listener(
                 let broker = Arc::clone(&broker);
                 let tls = tls_acceptor.clone();
                 let sd = shutdown.clone();
-                let client_host = peer_addr.ip().to_string();
+                let client_host = StrBytes::from_string(peer_addr.ip().to_string());
 
                 tokio::spawn(async move {
                     broker.metrics.active_connections.inc();
@@ -212,7 +213,7 @@ pub async fn serve_kafka_listener(
                                 let authenticated = !broker.config.security_protocol.requires_sasl();
                                 let conn = ConnectionState {
                                     client_host,
-                                    principal: peer_principal,
+                                    principal: Arc::new(peer_principal),
                                     authenticated,
                                     sasl_session: None,
                                     sasl_bare_mode: false,
@@ -227,7 +228,7 @@ pub async fn serve_kafka_listener(
                         let authenticated = !broker.config.security_protocol.requires_sasl();
                         let conn = ConnectionState {
                             client_host,
-                            principal: Principal::anonymous(),
+                            principal: Arc::new(Principal::anonymous()),
                             authenticated,
                             sasl_session: None,
                             sasl_bare_mode: false,

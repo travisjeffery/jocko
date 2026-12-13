@@ -23,7 +23,7 @@ use kafka_protocol::messages::{
     OffsetForLeaderEpochResponse, ProduceRequest, ProduceResponse, ResponseHeader, TopicName,
 };
 use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
@@ -102,7 +102,7 @@ impl FetchPartitionPlan {
 }
 
 struct FetchTopicPlan {
-    topic: String,
+    topic: StrBytes,
     topic_id: Uuid,
     partitions: Vec<FetchPartitionPlan>,
 }
@@ -735,14 +735,14 @@ pub async fn handle_fetch_plan(
     let mut requested_list = Vec::with_capacity(req.topics.len());
     for topic in &req.topics {
         let resolved_name = if !topic.topic.is_empty() {
-            topic.topic.as_str().to_string()
+            topic.topic.0.clone()
         } else if !topic.topic_id.is_nil() {
             meta.topic_ids
                 .get(&topic.topic_id)
-                .cloned()
+                .map(|s| StrBytes::from_string(s.clone()))
                 .unwrap_or_default()
         } else {
-            String::new()
+            StrBytes::default()
         };
         for part in &topic.partitions {
             requested_list.push((
@@ -768,14 +768,14 @@ pub async fn handle_fetch_plan(
             .iter()
             .flat_map(|ft| {
                 let name = if !ft.topic.is_empty() {
-                    ft.topic.as_str().to_string()
+                    ft.topic.0.clone()
                 } else if !ft.topic_id.is_nil() {
                     meta.topic_ids
                         .get(&ft.topic_id)
-                        .cloned()
+                        .map(|s| StrBytes::from_string(s.clone()))
                         .unwrap_or_default()
                 } else {
-                    String::new()
+                    StrBytes::default()
                 };
                 ft.partitions.iter().map(move |&p| FetchPartitionKey {
                     topic: name.clone(),
@@ -815,8 +815,9 @@ pub async fn handle_fetch_plan(
     };
 
     // Perform first read attempt.
-    let (mut responses, mut total_record_bytes, mut has_error, waiters) = execute_fetch_pass(
+    let (mut responses, mut total_record_bytes, mut has_error) = execute_fetch_pass(
         broker,
+        &meta,
         ctx,
         &effective_partitions,
         isolation,
@@ -826,45 +827,64 @@ pub async fn handle_fetch_plan(
     );
 
     // Fetch Purgatory: if bytes < min_bytes and no errors and max_wait_ms > 0, await partition notify.
-    if total_record_bytes < min_bytes && !has_error && max_wait_ms > 0 && !waiters.is_empty() {
-        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let remaining = deadline - now;
-            // Await any single partition notifier (or short poll when multiple partitions).
-            let woke = if waiters.len() == 1 {
-                tokio::time::timeout(remaining, waiters[0].notified())
-                    .await
-                    .is_ok()
+    if total_record_bytes < min_bytes && !has_error && max_wait_ms > 0 {
+        let mut waiters: Vec<Arc<tokio::sync::Notify>> =
+            Vec::with_capacity(effective_partitions.len());
+        for (key, _) in &effective_partitions {
+            let topic_name = if !key.topic.is_empty() {
+                Some(key.topic.as_str())
+            } else if !key.topic_id.is_nil() {
+                meta.topic_ids.get(&key.topic_id).map(String::as_str)
             } else {
-                let mut futs = Vec::with_capacity(waiters.len());
-                for w in &waiters {
-                    futs.push(Box::pin(w.notified()));
-                }
-                tokio::time::timeout(remaining, futures::future::select_all(futs))
-                    .await
-                    .is_ok()
+                None
             };
-            if !woke {
-                break;
+            if let Some(name) = topic_name
+                && let Ok(log) = broker.open_or_get_log(name, key.partition)
+            {
+                waiters.push(log.notifier());
             }
-            let pass = execute_fetch_pass(
-                broker,
-                ctx,
-                &effective_partitions,
-                isolation,
-                is_follower,
-                max_bytes,
-                replica_id,
-            );
-            responses = pass.0;
-            total_record_bytes = pass.1;
-            has_error = pass.2;
-            if total_record_bytes >= min_bytes || has_error {
-                break;
+        }
+        if !waiters.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline - now;
+                let woke = if waiters.len() == 1 {
+                    tokio::time::timeout(remaining, waiters[0].notified())
+                        .await
+                        .is_ok()
+                } else {
+                    let mut futs = Vec::with_capacity(waiters.len());
+                    for w in &waiters {
+                        futs.push(Box::pin(w.notified()));
+                    }
+                    tokio::time::timeout(remaining, futures::future::select_all(futs))
+                        .await
+                        .is_ok()
+                };
+                if !woke {
+                    break;
+                }
+                let fresh_meta = broker.metadata_snapshot();
+                let pass = execute_fetch_pass(
+                    broker,
+                    &fresh_meta,
+                    ctx,
+                    &effective_partitions,
+                    isolation,
+                    is_follower,
+                    max_bytes,
+                    replica_id,
+                );
+                responses = pass.0;
+                total_record_bytes = pass.1;
+                has_error = pass.2;
+                if total_record_bytes >= min_bytes || has_error {
+                    break;
+                }
             }
         }
     }
@@ -908,48 +928,38 @@ pub async fn handle_fetch_plan(
 #[allow(clippy::too_many_arguments)]
 fn execute_fetch_pass(
     broker: &Arc<BrokerState>,
+    meta: &jocko_raft::ClusterMetadata,
     ctx: &RequestContext,
     partitions: &[(FetchPartitionKey, CachedFetchPartition)],
     isolation: IsolationLevel,
     is_follower: bool,
     max_bytes: usize,
     replica_id: i32,
-) -> (
-    Vec<FetchTopicPlan>,
-    usize,
-    bool,
-    Vec<Arc<tokio::sync::Notify>>,
-) {
-    let meta = broker.metadata_snapshot();
+) -> (Vec<FetchTopicPlan>, usize, bool) {
     let my_id = broker.config.broker_id;
 
-    // Group response partitions by (topic_name, topic_id) preserving order.
-    let mut topic_order: Vec<(String, Uuid)> = Vec::new();
-    let mut seen_topics: HashSet<(String, Uuid)> = HashSet::new();
-    let mut grouped: BTreeMap<(String, Uuid), Vec<FetchPartitionPlan>> = BTreeMap::new();
+    let mut responses: Vec<FetchTopicPlan> = Vec::with_capacity(1);
     let mut total_bytes = 0usize;
     let mut has_error = false;
-    let mut waiters: Vec<Arc<tokio::sync::Notify>> = Vec::new();
 
     for (key, fpart) in partitions {
         let (topic_name, topic_id, tmeta_opt) = if !key.topic.is_empty() {
-            let tm = meta.topics.get(&key.topic);
+            let tm = meta.topics.get(key.topic.as_str());
             let tid = tm.map(|t| t.topic_id).unwrap_or(key.topic_id);
             (key.topic.clone(), tid, tm)
         } else if !key.topic_id.is_nil() {
             if let Some(tm) = meta.topic_by_id(&key.topic_id) {
-                (tm.name.clone(), tm.topic_id, Some(tm))
+                (
+                    StrBytes::from_string(tm.name.clone()),
+                    tm.topic_id,
+                    Some(tm),
+                )
             } else {
-                (String::new(), key.topic_id, None)
+                (StrBytes::default(), key.topic_id, None)
             }
         } else {
-            (String::new(), Uuid::nil(), None)
+            (StrBytes::default(), Uuid::nil(), None)
         };
-
-        let group_key = (topic_name.clone(), topic_id);
-        if seen_topics.insert(group_key.clone()) {
-            topic_order.push(group_key.clone());
-        }
 
         let pdata = if !is_follower
             && !topic_name.is_empty()
@@ -957,7 +967,7 @@ fn execute_fetch_pass(
                 &ctx.principal,
                 &ctx.client_host,
                 ResourceType::Topic,
-                &topic_name,
+                topic_name.as_str(),
                 AclOperation::Read,
             ) {
             has_error = true;
@@ -975,17 +985,16 @@ fn execute_fetch_pass(
                 } else if fpart.current_leader_epoch > pmeta.leader_epoch {
                     has_error = true;
                     fetch_part_err(key.partition, ResponseError::UnknownLeaderEpoch)
-                } else if let Ok(log) = broker.open_or_get_log(&topic_name, key.partition) {
+                } else if let Ok(log) = broker.open_or_get_log(topic_name.as_str(), key.partition) {
                     if is_follower {
                         broker.record_follower_fetch(
-                            &topic_name,
+                            topic_name.as_str(),
                             key.partition,
                             replica_id,
                             fpart.fetch_offset,
                             log.log_end_offset(),
                         );
                     }
-                    waiters.push(log.notifier());
                     let remaining_budget = max_bytes.saturating_sub(total_bytes);
                     let part_budget = if fpart.partition_max_bytes > 0 {
                         (fpart.partition_max_bytes as usize).min(remaining_budget.max(1))
@@ -1066,24 +1075,23 @@ fn execute_fetch_pass(
             fetch_part_err(key.partition, err)
         };
 
-        grouped.entry(group_key).or_default().push(pdata);
+        if let Some(existing) = responses
+            .iter_mut()
+            .find(|t| t.topic_id == topic_id && t.topic.as_str() == topic_name.as_str())
+        {
+            existing.partitions.push(pdata);
+        } else {
+            let mut parts = Vec::with_capacity(partitions.len());
+            parts.push(pdata);
+            responses.push(FetchTopicPlan {
+                topic: topic_name,
+                topic_id,
+                partitions: parts,
+            });
+        }
     }
 
-    let responses = topic_order
-        .into_iter()
-        .map(|(topic, topic_id)| {
-            let partitions = grouped
-                .remove(&(topic.clone(), topic_id))
-                .unwrap_or_default();
-            FetchTopicPlan {
-                topic,
-                topic_id,
-                partitions,
-            }
-        })
-        .collect();
-
-    (responses, total_bytes, has_error, waiters)
+    (responses, total_bytes, has_error)
 }
 
 fn fetch_part_err(partition: i32, err: ResponseError) -> FetchPartitionPlan {
@@ -1298,7 +1306,7 @@ mod tests {
                 session_id,
                 vec![
                     FetchTopicPlan {
-                        topic: "orders".to_string(),
+                        topic: StrBytes::from_static_str("orders"),
                         topic_id: tid1,
                         partitions: vec![
                             FetchPartitionPlan {
@@ -1310,20 +1318,20 @@ mod tests {
                                 aborted_transactions: Some(aborted.clone()),
                                 records: PartitionRecordsPlan::Slices {
                                     slices: vec![
-                                        SegmentSlice {
-                                            file: Arc::clone(&f1),
-                                            log_path: path1.clone(),
-                                            position: 0,
-                                            len: rec1.len(),
-                                            next_offset: 50,
-                                        },
-                                        SegmentSlice {
-                                            file: Arc::clone(&f2),
-                                            log_path: path2.clone(),
-                                            position: 0,
-                                            len: rec2.len(),
-                                            next_offset: 95,
-                                        },
+                                        SegmentSlice::new(
+                                            Arc::clone(&f1),
+                                            path1.clone(),
+                                            0,
+                                            rec1.len(),
+                                            50,
+                                        ),
+                                        SegmentSlice::new(
+                                            Arc::clone(&f2),
+                                            path2.clone(),
+                                            0,
+                                            rec2.len(),
+                                            95,
+                                        ),
                                     ],
                                     total_bytes: combined.len(),
                                 },
@@ -1340,7 +1348,7 @@ mod tests {
                         ],
                     },
                     FetchTopicPlan {
-                        topic: "payments".to_string(),
+                        topic: StrBytes::from_static_str("payments"),
                         topic_id: tid2,
                         partitions: vec![fetch_part_err(0, ResponseError::NotLeaderOrFollower)],
                     },

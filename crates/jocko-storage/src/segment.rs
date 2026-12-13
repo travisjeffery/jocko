@@ -114,6 +114,7 @@ struct BatchSpan {
 #[derive(Debug, Clone)]
 pub struct SegmentSlice {
     pub file: Arc<File>,
+    #[cfg(not(unix))]
     pub log_path: PathBuf,
     pub position: u64,
     pub len: usize,
@@ -121,9 +122,32 @@ pub struct SegmentSlice {
 }
 
 impl SegmentSlice {
+    /// Construct a `SegmentSlice` (portable across Unix and Windows).
+    pub fn new(
+        file: Arc<File>,
+        log_path: PathBuf,
+        position: u64,
+        len: usize,
+        next_offset: i64,
+    ) -> Self {
+        #[cfg(unix)]
+        let _ = log_path;
+        Self {
+            file,
+            #[cfg(not(unix))]
+            log_path,
+            position,
+            len,
+            next_offset,
+        }
+    }
+
     /// Read the exact byte slice into `dst` (which must have length `self.len`).
     pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
         debug_assert_eq!(dst.len(), self.len);
+        #[cfg(unix)]
+        read_exact_at_shared(&self.file, Path::new(""), dst, self.position)?;
+        #[cfg(not(unix))]
         read_exact_at_shared(&self.file, &self.log_path, dst, self.position)?;
         Ok(())
     }
@@ -702,6 +726,7 @@ impl Segment {
             let slice_len = ((last.position - slice_start) + last.len as u64) as usize;
             return Ok(Some(SegmentSlice {
                 file: Arc::clone(&self.file),
+                #[cfg(not(unix))]
                 log_path: self.log_path.clone(),
                 position: slice_start,
                 len: slice_len,
@@ -788,6 +813,7 @@ impl Segment {
 
         Ok(slice_start.map(|position| SegmentSlice {
             file: Arc::clone(&self.file),
+            #[cfg(not(unix))]
             log_path: self.log_path.clone(),
             position,
             len: slice_len,

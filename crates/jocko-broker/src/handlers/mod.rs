@@ -34,17 +34,17 @@ use std::time::Instant;
 /// Per-request metadata derived from connection state and `RequestHeader`.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
-    pub client_id: String,
-    pub client_host: String,
-    pub principal: Principal,
+    pub client_id: StrBytes,
+    pub client_host: StrBytes,
+    pub principal: Arc<Principal>,
     pub api_version: i16,
     pub correlation_id: i32,
 }
 
 /// Mutable per-connection security & SASL state.
 pub struct ConnectionState {
-    pub client_host: String,
-    pub principal: Principal,
+    pub client_host: StrBytes,
+    pub principal: Arc<Principal>,
     pub authenticated: bool,
     pub sasl_session: Option<SaslServerSession>,
     /// True after `SaslHandshake` v0 (bare SASL frames instead of `SaslAuthenticate` RPCs).
@@ -140,13 +140,9 @@ pub async fn dispatch_request(
     let header = RequestHeader::decode(&mut cursor, req_header_ver)?;
 
     let ctx = RequestContext {
-        client_id: header
-            .client_id
-            .as_ref()
-            .map(|s| s.as_str().to_string())
-            .unwrap_or_default(),
+        client_id: header.client_id.unwrap_or_default(),
         client_host: conn.client_host.clone(),
-        principal: conn.principal.clone(),
+        principal: Arc::clone(&conn.principal),
         api_version,
         correlation_id: header.correlation_id,
     };
@@ -757,7 +753,7 @@ fn handle_sasl_authenticate(
             principal,
             final_response,
         }) => {
-            conn.principal = principal;
+            conn.principal = Arc::new(principal);
             conn.authenticated = true;
             conn.sasl_session = None;
             let resp = SaslAuthenticateResponse::default()
@@ -802,7 +798,7 @@ fn handle_bare_sasl_frame(
             principal,
             final_response,
         }) => {
-            conn.principal = principal;
+            conn.principal = Arc::new(principal);
             conn.authenticated = true;
             conn.sasl_session = None;
             conn.sasl_bare_mode = false;
