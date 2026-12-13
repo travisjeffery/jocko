@@ -169,6 +169,139 @@ pub fn parse_batch_v2_header(buf: &[u8], verify_crc: bool) -> Result<BatchMeta> 
     Ok(meta)
 }
 
+/// Validated RecordBatch v2 byte range inside a caller-owned mutable buffer.
+#[derive(Debug, Clone)]
+pub struct ValidatedBatchSpan {
+    pub start: usize,
+    pub end: usize,
+    pub meta: BatchMeta,
+}
+
+/// Collection of validated in-place batch spans avoiding heap allocation for the single-batch case.
+pub enum ValidatedBatchSpans {
+    Empty,
+    Single(ValidatedBatchSpan),
+    Many(Vec<ValidatedBatchSpan>),
+}
+
+impl ValidatedBatchSpans {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[ValidatedBatchSpan] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(s) => std::slice::from_ref(s),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [ValidatedBatchSpan] {
+        match self {
+            Self::Empty => &mut [],
+            Self::Single(s) => std::slice::from_mut(s),
+            Self::Many(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+/// Validate CRC32C and parse all RecordBatch v2 headers in `raw` without allocating or copying.
+///
+/// Returns `Ok(None)` only when legacy MessageSet v0/v1 upconversion or broker-side recompression
+/// is required (caller should fall back to `split_and_normalize_batches`).
+pub fn validate_batches_v2_in_place(
+    raw: &[u8],
+    compression_cfg: CompressionConfig,
+) -> Result<Option<ValidatedBatchSpans>> {
+    if raw.is_empty() {
+        return Ok(Some(ValidatedBatchSpans::Empty));
+    }
+
+    // Legacy MessageSet v0/v1 needs decode + upconvert.
+    if raw.len() > MAGIC_OFFSET && (raw[MAGIC_OFFSET] as i8) < 2 {
+        return Ok(None);
+    }
+
+    let override_codec = compression_cfg.to_override_codec();
+    let mut pos = 0usize;
+    let mut first: Option<ValidatedBatchSpan> = None;
+    let mut many: Option<Vec<ValidatedBatchSpan>> = None;
+
+    while pos < raw.len() {
+        let slice = &raw[pos..];
+        let meta = parse_batch_v2_header(slice, true)?;
+        let frame_len = meta.total_len();
+        if let Some(target_codec) = override_codec
+            && meta.compression()? != target_codec
+        {
+            return Ok(None);
+        }
+
+        let span = ValidatedBatchSpan {
+            start: pos,
+            end: pos + frame_len,
+            meta,
+        };
+        if let Some(ref mut vec) = many {
+            vec.push(span);
+        } else if let Some(prev) = first.take() {
+            let mut vec = Vec::with_capacity(4);
+            vec.push(prev);
+            vec.push(span);
+            many = Some(vec);
+        } else {
+            first = Some(span);
+        }
+
+        pos += frame_len;
+    }
+
+    if let Some(vec) = many {
+        Ok(Some(ValidatedBatchSpans::Many(vec)))
+    } else if let Some(single) = first {
+        Ok(Some(ValidatedBatchSpans::Single(single)))
+    } else {
+        Ok(Some(ValidatedBatchSpans::Empty))
+    }
+}
+
+/// Patch a validated RecordBatch v2 frame in place and update its already-parsed `BatchMeta`
+/// without re-parsing the 61-byte header.
+#[inline]
+pub fn patch_batch_v2_in_place(
+    frame: &mut [u8],
+    meta: &mut BatchMeta,
+    base_offset: i64,
+    leader_epoch: i32,
+    ts_type: TimestampTypeConfig,
+    now_ms: i64,
+) -> i64 {
+    frame[0..8].copy_from_slice(&base_offset.to_be_bytes());
+    frame[12..16].copy_from_slice(&leader_epoch.to_be_bytes());
+    meta.base_offset = base_offset;
+    meta.partition_leader_epoch = leader_epoch;
+
+    match ts_type {
+        TimestampTypeConfig::CreateTime => -1,
+        TimestampTypeConfig::LogAppendTime => {
+            meta.attributes |= 0x08;
+            meta.base_timestamp = now_ms;
+            meta.max_timestamp = now_ms;
+            frame[21..23].copy_from_slice(&meta.attributes.to_be_bytes());
+            frame[27..35].copy_from_slice(&now_ms.to_be_bytes());
+            frame[35..43].copy_from_slice(&now_ms.to_be_bytes());
+            let new_crc = crc32c(&frame[ATTRIBUTES_OFFSET..]);
+            meta.crc = new_crc;
+            frame[CRC_OFFSET..ATTRIBUTES_OFFSET].copy_from_slice(&new_crc.to_be_bytes());
+            now_ms
+        }
+    }
+}
+
 /// Split an incoming Produce payload into individual validated RecordBatch v2 byte buffers.
 ///
 /// Legacy MessageSet v0/v1 payloads are transparently decoded and upconverted to RecordBatch v2.

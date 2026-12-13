@@ -1,7 +1,7 @@
 use crate::broker::BrokerState;
 use crate::handlers::messaging::{FetchWirePlan, FetchWireSegment};
 use crate::handlers::{ConnectionState, DispatchResult, dispatch_request};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use jocko_security::{Principal, extract_peer_principal};
 use kafka_protocol::protocol::StrBytes;
 use std::future::Future;
@@ -246,7 +246,7 @@ async fn read_next_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     shutdown: &mut watch::Receiver<bool>,
-) -> anyhow::Result<Option<Bytes>> {
+) -> anyhow::Result<Option<BytesMut>> {
     while buf.len() < 4 {
         if buf.capacity() - buf.len() < READ_BUF_MIN_SPARE {
             buf.reserve(READ_BUF_CAPACITY);
@@ -286,8 +286,7 @@ async fn read_next_frame<S: AsyncRead + Unpin>(
     }
 
     buf.advance(4);
-    let payload = buf.split_to(frame_len).freeze();
-    Ok(Some(payload))
+    Ok(Some(buf.split_to(frame_len)))
 }
 
 async fn run_connection<S>(

@@ -101,7 +101,7 @@ fn encode_response<Resp: Encodable + HeaderVersion>(
 pub async fn dispatch_request(
     broker: &Arc<BrokerState>,
     conn: &mut ConnectionState,
-    raw_frame: Bytes,
+    mut raw_frame: BytesMut,
 ) -> anyhow::Result<DispatchResult> {
     // Handle SASL v0 bare framing (after SaslHandshake v0).
     if conn.sasl_bare_mode {
@@ -135,18 +135,6 @@ pub async fn dispatch_request(
         anyhow::bail!("unsupported {:?} version {api_version}", api_key);
     }
 
-    let req_header_ver = api_key.request_header_version(api_version);
-    let mut cursor = raw_frame;
-    let header = RequestHeader::decode(&mut cursor, req_header_ver)?;
-
-    let ctx = RequestContext {
-        client_id: header.client_id.unwrap_or_default(),
-        client_host: conn.client_host.clone(),
-        principal: Arc::clone(&conn.principal),
-        api_version,
-        correlation_id: header.correlation_id,
-    };
-
     // Enforce SASL authentication before any non-handshake RPC on SASL_* listeners.
     if broker.config.security_protocol.requires_sasl()
         && !conn.authenticated
@@ -160,6 +148,52 @@ pub async fn dispatch_request(
             api_key
         );
     }
+
+    let req_header_ver = api_key.request_header_version(api_version);
+
+    // Zero-copy mutable fast path for Produce: keep `raw_frame` mutable so RecordBatch v2
+    // baseOffset and partitionLeaderEpoch are patched in place without copying the payload.
+    if api_key == ApiKey::Produce {
+        let started = Instant::now();
+        let res = match messaging::handle_produce_mut(
+            broker,
+            conn,
+            api_version,
+            req_header_ver,
+            &mut raw_frame,
+        )
+        .await
+        {
+            Ok((acks, correlation_id, resp)) => {
+                if acks == 0 {
+                    Ok(DispatchResult::NoReply)
+                } else {
+                    Ok(DispatchResult::Reply(encode_response(
+                        ApiKey::Produce,
+                        api_version,
+                        correlation_id,
+                        &resp,
+                    )?))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        broker
+            .metrics
+            .record_request(api_key, res.is_ok(), started.elapsed().as_secs_f64());
+        return res;
+    }
+
+    let mut cursor = raw_frame.freeze();
+    let header = RequestHeader::decode(&mut cursor, req_header_ver)?;
+
+    let ctx = RequestContext {
+        client_id: header.client_id.unwrap_or_default(),
+        client_host: conn.client_host.clone(),
+        principal: Arc::clone(&conn.principal),
+        api_version,
+        correlation_id: header.correlation_id,
+    };
 
     let started = Instant::now();
     tracing::debug!(?api_key, api_version, corr = ctx.correlation_id, client = %ctx.client_id, "dispatch");

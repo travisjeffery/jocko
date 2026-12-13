@@ -1,9 +1,10 @@
 use crate::batch::{
     BatchMeta, build_control_batch, decode_control_marker_details, parse_batch_v2_header,
-    patch_batch_v2, split_and_normalize_batches,
+    patch_batch_v2, patch_batch_v2_in_place, split_and_normalize_batches,
+    validate_batches_v2_in_place,
 };
 use crate::cleaner::{CleanupStats, run_delete_retention, run_log_compaction};
-use crate::config::LogConfig;
+use crate::config::{CompressionConfig, LogConfig};
 use crate::error::{Result, StorageError};
 use crate::producer_state::{AbortedTransaction, ActiveProducerInfo, ProducerStateStore};
 use crate::segment::{LOG_SUFFIX, Segment, SegmentSlice};
@@ -12,6 +13,7 @@ use parking_lot::RwLock;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
@@ -104,6 +106,8 @@ struct PartitionLogInner {
 pub struct PartitionLog {
     inner: Arc<RwLock<PartitionLogInner>>,
     append_notify: Arc<Notify>,
+    max_message_bytes: Arc<AtomicUsize>,
+    compression_type: Arc<AtomicU8>,
 }
 
 impl PartitionLog {
@@ -189,6 +193,9 @@ impl PartitionLog {
             producer_state.assign_leader_epoch(0, log_start_offset);
         }
 
+        let max_message_bytes = Arc::new(AtomicUsize::new(config.max_message_bytes));
+        let compression_type = Arc::new(AtomicU8::new(config.compression_type.to_u8()));
+
         Ok(Self {
             inner: Arc::new(RwLock::new(PartitionLogInner {
                 dir,
@@ -201,6 +208,8 @@ impl PartitionLog {
                 last_flush_ms: now,
             })),
             append_notify: Arc::new(Notify::new()),
+            max_message_bytes,
+            compression_type,
         })
     }
 
@@ -218,7 +227,11 @@ impl PartitionLog {
     }
 
     pub fn update_config(&self, config: LogConfig) {
+        let max_bytes = config.max_message_bytes;
+        let compression = config.compression_type.to_u8();
         self.inner.write().config = config;
+        self.max_message_bytes.store(max_bytes, Ordering::Release);
+        self.compression_type.store(compression, Ordering::Release);
     }
 
     pub fn log_start_offset(&self) -> i64 {
@@ -257,6 +270,153 @@ impl PartitionLog {
         }
     }
 
+    /// Zero-copy, lock-free-CRC append for a caller-owned mutable Produce records buffer.
+    ///
+    /// Validates CRC32C and parses RecordBatch v2 headers outside the partition write lock, then
+    /// patches `baseOffset` / `partitionLeaderEpoch` (and `LogAppendTime` when configured) in place
+    /// before writing the contiguous frame directly to the active segment.
+    pub fn append_client_batches_mut(
+        &self,
+        raw_records: &mut [u8],
+        leader_epoch: i32,
+        advance_hw: bool,
+    ) -> Result<AppendResult> {
+        let now = now_epoch_ms();
+        let snap_max_bytes = self.max_message_bytes.load(Ordering::Acquire);
+        let snap_compression =
+            CompressionConfig::from_u8(self.compression_type.load(Ordering::Acquire));
+
+        if raw_records.len() > snap_max_bytes {
+            return Err(StorageError::MessageTooLarge {
+                size: raw_records.len(),
+                max: snap_max_bytes,
+            });
+        }
+
+        // Validate CRC32C and parse batch headers in parallel outside `self.inner.write()`.
+        let mut validated_opt = validate_batches_v2_in_place(raw_records, snap_compression)?;
+
+        let mut g = self.inner.write();
+        if g.config.max_message_bytes != snap_max_bytes
+            || g.config.compression_type != snap_compression
+        {
+            if raw_records.len() > g.config.max_message_bytes {
+                return Err(StorageError::MessageTooLarge {
+                    size: raw_records.len(),
+                    max: g.config.max_message_bytes,
+                });
+            }
+            validated_opt = validate_batches_v2_in_place(raw_records, g.config.compression_type)?;
+        }
+
+        let Some(mut spans) = validated_opt else {
+            // Fallback for legacy MessageSet v0/v1 upconversion or broker recompression.
+            let frames = split_and_normalize_batches(raw_records, g.config.compression_type)?;
+            return self.append_owned_frames_locked(g, frames, leader_epoch, advance_hw, now);
+        };
+
+        if spans.is_empty() {
+            let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            return Ok(AppendResult {
+                base_offset: leo,
+                last_offset: leo - 1,
+                log_append_time: -1,
+                log_start_offset: g.log_start_offset,
+                record_count: 0,
+                duplicate: false,
+            });
+        }
+
+        // Validate idempotent sequence/epoch across all batches before mutating the log.
+        for span in spans.as_slice() {
+            let meta = &span.meta;
+            match g.producer_state.validate_append(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+            ) {
+                Ok(()) => {}
+                Err(StorageError::DuplicateSequenceNumber {
+                    base_offset,
+                    last_offset,
+                    timestamp,
+                }) => {
+                    return Ok(AppendResult {
+                        base_offset,
+                        last_offset,
+                        log_append_time: timestamp,
+                        log_start_offset: g.log_start_offset,
+                        record_count: (last_offset - base_offset + 1) as i32,
+                        duplicate: true,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+        g.producer_state
+            .assign_leader_epoch(leader_epoch, first_base_offset);
+
+        let mut last_offset = first_base_offset;
+        let mut log_append_time = -1i64;
+        let mut total_records = 0i32;
+
+        let ts_type = g.config.message_timestamp_type;
+        for span in spans.as_mut_slice() {
+            let frame = &mut raw_records[span.start..span.end];
+            Self::maybe_roll_segment(&mut g, frame.len() as u64, now)?;
+            let base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
+            let append_ts = patch_batch_v2_in_place(
+                frame,
+                &mut span.meta,
+                base_offset,
+                leader_epoch,
+                ts_type,
+                now,
+            );
+            if append_ts >= 0 {
+                log_append_time = append_ts;
+            }
+            let meta = &span.meta;
+            let flushed = Self::append_frame_locked(&mut g, frame, meta, now)?;
+            g.producer_state.record_data_batch(
+                meta.producer_id,
+                meta.producer_epoch,
+                meta.base_sequence,
+                meta.last_sequence(),
+                meta.base_offset,
+                meta.last_offset(),
+                meta.max_timestamp,
+                meta.is_transactional(),
+            );
+            if flushed {
+                let dir = g.dir.clone();
+                g.producer_state.persist_at(&dir, meta.next_offset())?;
+            }
+            last_offset = meta.last_offset();
+            total_records += meta.records_count.max(meta.last_offset_delta + 1);
+        }
+
+        let new_leo = last_offset + 1;
+        if advance_hw {
+            g.high_watermark = new_leo;
+        }
+        let log_start_offset = g.log_start_offset;
+        drop(g);
+        self.append_notify.notify_waiters();
+
+        Ok(AppendResult {
+            base_offset: first_base_offset,
+            last_offset,
+            log_append_time,
+            log_start_offset,
+            record_count: total_records,
+            duplicate: false,
+        })
+    }
+
     /// Append client-produced RecordBatch(es) as the partition leader.
     ///
     /// If `advance_hw` is true (e.g., RF=1 / single-broker ISR), high watermark immediately
@@ -269,16 +429,41 @@ impl PartitionLog {
         advance_hw: bool,
     ) -> Result<AppendResult> {
         let now = now_epoch_ms();
-        let mut g = self.inner.write();
+        let snap_max_bytes = self.max_message_bytes.load(Ordering::Acquire);
+        let snap_compression =
+            CompressionConfig::from_u8(self.compression_type.load(Ordering::Acquire));
 
-        if raw_records.len() > g.config.max_message_bytes {
+        if raw_records.len() > snap_max_bytes {
             return Err(StorageError::MessageTooLarge {
                 size: raw_records.len(),
-                max: g.config.max_message_bytes,
+                max: snap_max_bytes,
             });
         }
 
-        let mut frames = split_and_normalize_batches(raw_records, g.config.compression_type)?;
+        let mut frames = split_and_normalize_batches(raw_records, snap_compression)?;
+        let g = self.inner.write();
+        if g.config.max_message_bytes != snap_max_bytes
+            || g.config.compression_type != snap_compression
+        {
+            if raw_records.len() > g.config.max_message_bytes {
+                return Err(StorageError::MessageTooLarge {
+                    size: raw_records.len(),
+                    max: g.config.max_message_bytes,
+                });
+            }
+            frames = split_and_normalize_batches(raw_records, g.config.compression_type)?;
+        }
+        self.append_owned_frames_locked(g, frames, leader_epoch, advance_hw, now)
+    }
+
+    fn append_owned_frames_locked(
+        &self,
+        mut g: parking_lot::RwLockWriteGuard<'_, PartitionLogInner>,
+        mut frames: Vec<Vec<u8>>,
+        leader_epoch: i32,
+        advance_hw: bool,
+        now: i64,
+    ) -> Result<AppendResult> {
         if frames.is_empty() {
             let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
             return Ok(AppendResult {

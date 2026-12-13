@@ -181,6 +181,7 @@ pub struct Segment {
     log_path: PathBuf,
     recovery_path: PathBuf,
     has_checkpoint: bool,
+    cursor_at_end: bool,
     file: Arc<File>,
     batch_spans: Option<Vec<BatchSpan>>,
     offset_index: OffsetIndex,
@@ -362,6 +363,7 @@ impl Segment {
             log_path,
             recovery_path,
             has_checkpoint,
+            cursor_at_end: true,
             file: Arc::new(file),
             batch_spans,
             offset_index,
@@ -646,8 +648,12 @@ impl Segment {
     pub fn append(&mut self, frame: &[u8], meta: &BatchMeta) -> Result<u64> {
         self.invalidate_checkpoint();
         let position = self.size_bytes;
-        (&*self.file).seek(SeekFrom::End(0))?;
+        if !self.cursor_at_end {
+            (&*self.file).seek(SeekFrom::Start(position))?;
+        }
+        self.cursor_at_end = false;
         (&*self.file).write_all(frame)?;
+        self.cursor_at_end = true;
 
         if position == 0 || self.bytes_since_last_index >= self.index_interval_bytes {
             self.offset_index.append(meta.base_offset, position)?;
@@ -968,6 +974,7 @@ impl Segment {
             self.max_timestamp = -1;
             self.max_timestamp_offset = self.base_offset;
             self.bytes_since_last_index = 0;
+            self.cursor_at_end = true;
             self.batch_spans = Some(Vec::new());
             return Ok(());
         }
@@ -1011,6 +1018,7 @@ impl Segment {
         self.next_offset = new_next;
         self.max_timestamp = new_max_ts;
         self.max_timestamp_offset = new_max_ts_off;
+        self.cursor_at_end = true;
         self.batch_spans = if spans_valid { Some(spans) } else { None };
         Ok(())
     }
