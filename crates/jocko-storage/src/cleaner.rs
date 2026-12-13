@@ -322,6 +322,8 @@ pub fn run_log_compaction(
             let dst = dir.join(format!("{stem}{suffix}"));
             if src.exists() {
                 fs::rename(&src, &dst)?;
+            } else if suffix == RECOVERY_SUFFIX {
+                let _ = fs::remove_file(&dst);
             }
         }
         let _ = fs::remove_dir_all(&clean_dir);
