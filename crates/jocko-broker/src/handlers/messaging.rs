@@ -436,7 +436,7 @@ pub async fn handle_metadata(
     MetadataResponse::default()
         .with_throttle_time_ms(0)
         .with_brokers(brokers)
-        .with_cluster_id(Some(StrBytes::from_string(meta.cluster_id)))
+        .with_cluster_id(Some(StrBytes::from_string(meta.cluster_id.clone())))
         .with_controller_id(controller_id.into())
         .with_topics(topic_responses)
         .with_cluster_authorized_operations(-2147483648)
@@ -503,8 +503,13 @@ pub async fn handle_produce(
     let mut pending_acks: Vec<(usize, usize, String, i32, i64, i32)> = Vec::new();
 
     for (t_idx, topic_data) in req.topic_data.into_iter().enumerate() {
-        let resolved_name =
-            broker.resolve_topic_name(topic_data.name.as_str(), topic_data.topic_id);
+        let resolved_name: Option<&str> = if !topic_data.name.is_empty() {
+            Some(topic_data.name.as_str())
+        } else if !topic_data.topic_id.is_nil() {
+            meta.topic_ids.get(&topic_data.topic_id).map(String::as_str)
+        } else {
+            None
+        };
         let Some(topic_name) = resolved_name else {
             let part_resps = topic_data
                 .partition_data
@@ -531,12 +536,15 @@ pub async fn handle_produce(
             &ctx.principal,
             &ctx.client_host,
             ResourceType::Topic,
-            &topic_name,
+            topic_name,
             AclOperation::Write,
         );
 
-        let topic_meta = meta.topics.get(&topic_name);
-        let log_cfg = broker.effective_log_config(&topic_name);
+        let topic_meta = meta.topics.get(topic_name);
+        let min_insync_replicas = topic_meta
+            .and_then(|t| t.configs.get("min.insync.replicas"))
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(broker.config.default_log_config.min_insync_replicas);
         let mut part_responses = Vec::with_capacity(topic_data.partition_data.len());
 
         for (p_idx, pdata) in topic_data.partition_data.into_iter().enumerate() {
@@ -572,7 +580,7 @@ pub async fn handle_produce(
                 part_responses.push(produce_err(pdata.index, ResponseError::NotLeaderOrFollower));
                 continue;
             }
-            if acks == -1 && (pmeta.isr.len() as i32) < log_cfg.min_insync_replicas {
+            if acks == -1 && (pmeta.isr.len() as i32) < min_insync_replicas {
                 part_responses.push(produce_err(pdata.index, ResponseError::NotEnoughReplicas));
                 continue;
             }
@@ -580,7 +588,7 @@ pub async fn handle_produce(
             let raw = pdata.records.unwrap_or_default();
             total_bytes += raw.len();
 
-            let log = match broker.open_or_get_log(&topic_name, pdata.index) {
+            let log = match broker.open_or_get_log(topic_name, pdata.index) {
                 Ok(l) => l,
                 Err(_) => {
                     part_responses.push(produce_err(pdata.index, ResponseError::KafkaStorageError));
@@ -602,10 +610,10 @@ pub async fn handle_produce(
                         pending_acks.push((
                             t_idx,
                             p_idx,
-                            topic_name.clone(),
+                            topic_name.to_string(),
                             pdata.index,
                             target_leo,
-                            log_cfg.min_insync_replicas,
+                            min_insync_replicas,
                         ));
                     }
 
@@ -627,9 +635,14 @@ pub async fn handle_produce(
         let tid = topic_meta
             .map(|t| t.topic_id)
             .unwrap_or(topic_data.topic_id);
+        let resp_name = if !topic_data.name.is_empty() {
+            topic_data.name
+        } else {
+            TopicName::from(StrBytes::from_string(topic_name.to_string()))
+        };
         topic_responses.push(
             TopicProduceResponse::default()
-                .with_name(TopicName::from(StrBytes::from_string(topic_name)))
+                .with_name(resp_name)
                 .with_topic_id(tid)
                 .with_partition_responses(part_responses),
         );
@@ -716,12 +729,21 @@ pub async fn handle_fetch_plan(
     let min_bytes = req.min_bytes.max(1) as usize;
     let max_wait_ms = req.max_wait_ms.clamp(0, 30_000) as u64;
 
+    let meta = broker.metadata_snapshot();
+
     // Flatten requested partitions and resolve KIP-227 fetch session (for client fetches).
-    let mut requested_list = Vec::new();
+    let mut requested_list = Vec::with_capacity(req.topics.len());
     for topic in &req.topics {
-        let resolved_name = broker
-            .resolve_topic_name(topic.topic.as_str(), topic.topic_id)
-            .unwrap_or_else(|| topic.topic.as_str().to_string());
+        let resolved_name = if !topic.topic.is_empty() {
+            topic.topic.as_str().to_string()
+        } else if !topic.topic_id.is_nil() {
+            meta.topic_ids
+                .get(&topic.topic_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         for part in &topic.partitions {
             requested_list.push((
                 FetchPartitionKey {
@@ -739,20 +761,30 @@ pub async fn handle_fetch_plan(
         }
     }
 
-    let forgotten: Vec<FetchPartitionKey> = req
-        .forgotten_topics_data
-        .iter()
-        .flat_map(|ft| {
-            let name = broker
-                .resolve_topic_name(ft.topic.as_str(), ft.topic_id)
-                .unwrap_or_else(|| ft.topic.as_str().to_string());
-            ft.partitions.iter().map(move |&p| FetchPartitionKey {
-                topic: name.clone(),
-                topic_id: ft.topic_id,
-                partition: p,
+    let forgotten: Vec<FetchPartitionKey> = if req.forgotten_topics_data.is_empty() {
+        Vec::new()
+    } else {
+        req.forgotten_topics_data
+            .iter()
+            .flat_map(|ft| {
+                let name = if !ft.topic.is_empty() {
+                    ft.topic.as_str().to_string()
+                } else if !ft.topic_id.is_nil() {
+                    meta.topic_ids
+                        .get(&ft.topic_id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                ft.partitions.iter().map(move |&p| FetchPartitionKey {
+                    topic: name.clone(),
+                    topic_id: ft.topic_id,
+                    partition: p,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
 
     let (session_id, is_incremental, effective_partitions) = if !is_follower && ctx.api_version >= 7
     {
@@ -851,10 +883,9 @@ pub async fn handle_fetch_plan(
         .fetch_bytes_total
         .inc_by(total_record_bytes as u64);
 
-    let throttle_ms = if is_follower {
+    let throttle_ms = if is_follower || meta.client_quotas.is_empty() {
         0
     } else {
-        let meta = broker.metadata_snapshot();
         broker.quotas.record_and_throttle(
             &meta.client_quotas,
             &ctx.principal.name,

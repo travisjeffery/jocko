@@ -345,6 +345,10 @@ impl RaftController {
         self.state_machine.metadata_snapshot()
     }
 
+    pub fn metadata_arc(&self) -> Arc<ClusterMetadata> {
+        self.state_machine.metadata_arc()
+    }
+
     pub fn with_metadata<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&ClusterMetadata) -> R,

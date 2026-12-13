@@ -1,11 +1,43 @@
+use kafka_protocol::messages::ApiKey;
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
-    TextEncoder,
+    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
+    Registry, TextEncoder,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+#[derive(Clone)]
+struct ApiMetricHandles {
+    ok: IntCounter,
+    err: IntCounter,
+    duration: Histogram,
+}
+
+impl ApiMetricHandles {
+    fn resolve(
+        requests_total: &IntCounterVec,
+        request_duration_seconds: &HistogramVec,
+        label: &str,
+    ) -> Self {
+        Self {
+            ok: requests_total.with_label_values(&[label, "ok"]),
+            err: requests_total.with_label_values(&[label, "err"]),
+            duration: request_duration_seconds.with_label_values(&[label]),
+        }
+    }
+
+    #[inline]
+    fn record(&self, ok: bool, duration_secs: f64) {
+        if ok {
+            self.ok.inc();
+        } else {
+            self.err.inc();
+        }
+        self.duration.observe(duration_secs);
+    }
+}
 
 /// Prometheus metrics registry for a Jocko broker instance.
 #[derive(Clone)]
@@ -24,6 +56,14 @@ pub struct BrokerMetrics {
     pub active_transactions_count: IntGauge,
     pub raft_term: IntGauge,
     pub raft_is_leader: IntGauge,
+    produce_handles: ApiMetricHandles,
+    fetch_handles: ApiMetricHandles,
+    metadata_handles: ApiMetricHandles,
+    list_offsets_handles: ApiMetricHandles,
+    offset_commit_handles: ApiMetricHandles,
+    offset_fetch_handles: ApiMetricHandles,
+    heartbeat_handles: ApiMetricHandles,
+    api_versions_handles: ApiMetricHandles,
 }
 
 impl Default for BrokerMetrics {
@@ -116,6 +156,23 @@ impl BrokerMetrics {
         let _ = registry.register(Box::new(raft_term.clone()));
         let _ = registry.register(Box::new(raft_is_leader.clone()));
 
+        let produce_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "Produce");
+        let fetch_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "Fetch");
+        let metadata_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "Metadata");
+        let list_offsets_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "ListOffsets");
+        let offset_commit_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "OffsetCommit");
+        let offset_fetch_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "OffsetFetch");
+        let heartbeat_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "Heartbeat");
+        let api_versions_handles =
+            ApiMetricHandles::resolve(&requests_total, &request_duration_seconds, "ApiVersions");
+
         Self {
             registry: Arc::new(registry),
             requests_total,
@@ -131,6 +188,39 @@ impl BrokerMetrics {
             active_transactions_count,
             raft_term,
             raft_is_leader,
+            produce_handles,
+            fetch_handles,
+            metadata_handles,
+            list_offsets_handles,
+            offset_commit_handles,
+            offset_fetch_handles,
+            heartbeat_handles,
+            api_versions_handles,
+        }
+    }
+
+    /// Record request count and latency without formatting or label-map locking on hot APIs.
+    #[inline]
+    pub fn record_request(&self, api_key: ApiKey, ok: bool, duration_secs: f64) {
+        match api_key {
+            ApiKey::Produce => self.produce_handles.record(ok, duration_secs),
+            ApiKey::Fetch => self.fetch_handles.record(ok, duration_secs),
+            ApiKey::Metadata => self.metadata_handles.record(ok, duration_secs),
+            ApiKey::ListOffsets => self.list_offsets_handles.record(ok, duration_secs),
+            ApiKey::OffsetCommit => self.offset_commit_handles.record(ok, duration_secs),
+            ApiKey::OffsetFetch => self.offset_fetch_handles.record(ok, duration_secs),
+            ApiKey::Heartbeat => self.heartbeat_handles.record(ok, duration_secs),
+            ApiKey::ApiVersions => self.api_versions_handles.record(ok, duration_secs),
+            other => {
+                let api_label = format!("{other:?}");
+                let status = if ok { "ok" } else { "err" };
+                self.requests_total
+                    .with_label_values(&[&api_label, status])
+                    .inc();
+                self.request_duration_seconds
+                    .with_label_values(&[&api_label])
+                    .observe(duration_secs);
+            }
         }
     }
 

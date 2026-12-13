@@ -166,7 +166,6 @@ pub async fn dispatch_request(
     }
 
     let started = Instant::now();
-    let api_label = format!("{api_key:?}");
     tracing::debug!(?api_key, api_version, corr = ctx.correlation_id, client = %ctx.client_id, "dispatch");
 
     let res: anyhow::Result<DispatchResult> = match api_key {
@@ -671,17 +670,9 @@ pub async fn dispatch_request(
         other => anyhow::bail!("unimplemented Kafka ApiKey {:?}", other),
     };
 
-    let status = if res.is_ok() { "ok" } else { "err" };
     broker
         .metrics
-        .requests_total
-        .with_label_values(&[&api_label, status])
-        .inc();
-    broker
-        .metrics
-        .request_duration_seconds
-        .with_label_values(&[&api_label])
-        .observe(started.elapsed().as_secs_f64());
+        .record_request(api_key, res.is_ok(), started.elapsed().as_secs_f64());
 
     res
 }

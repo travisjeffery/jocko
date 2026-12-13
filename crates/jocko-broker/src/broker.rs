@@ -29,7 +29,7 @@ use kafka_protocol::messages::write_txn_markers_request::{
 };
 use kafka_protocol::messages::{TopicName, WriteTxnMarkersRequest};
 use kafka_protocol::protocol::StrBytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -58,6 +58,7 @@ pub struct BrokerState {
     pub advertised_port: i32,
     pub raft: RaftController,
     pub logs: DashMap<(String, i32), PartitionLog>,
+    log_lookup: RwLock<HashMap<String, Vec<Option<PartitionLog>>>>,
     pub groups: GroupCoordinator,
     pub kip848: Kip848Coordinator,
     pub txns: TransactionCoordinator,
@@ -77,8 +78,45 @@ pub struct BrokerState {
 }
 
 impl BrokerState {
+    fn register_log(&self, topic: String, partition: i32, log: PartitionLog) {
+        if partition >= 0 {
+            let idx = partition as usize;
+            let mut lookup = self.log_lookup.write();
+            let slots = lookup.entry(topic.clone()).or_default();
+            if slots.len() <= idx {
+                slots.resize(idx + 1, None);
+            }
+            slots[idx] = Some(log.clone());
+        }
+        self.logs.insert((topic, partition), log);
+    }
+
+    fn unregister_log(&self, key: &(String, i32)) -> Option<PartitionLog> {
+        if key.1 >= 0 {
+            let idx = key.1 as usize;
+            let mut lookup = self.log_lookup.write();
+            if let Some(slots) = lookup.get_mut(&key.0) {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = None;
+                }
+                if slots.iter().all(Option::is_none) {
+                    lookup.remove(&key.0);
+                }
+            }
+        }
+        self.logs.remove(key).map(|(_, log)| log)
+    }
+
     /// Open or fetch the local `PartitionLog` for `(topic, partition)`.
     pub fn open_or_get_log(&self, topic: &str, partition: i32) -> Result<PartitionLog> {
+        if partition >= 0 {
+            let lookup = self.log_lookup.read();
+            if let Some(slots) = lookup.get(topic)
+                && let Some(Some(existing)) = slots.get(partition as usize)
+            {
+                return Ok(existing.clone());
+            }
+        }
         let key = (topic.to_string(), partition);
         if let Some(existing) = self.logs.get(&key) {
             return Ok(existing.clone());
@@ -86,7 +124,7 @@ impl BrokerState {
         let log_cfg = self.effective_log_config(topic);
         let dir = partition_dir(&self.config.data_dir, topic, partition);
         let log = PartitionLog::open(dir, log_cfg)?;
-        self.logs.insert(key, log.clone());
+        self.register_log(key.0, key.1, log.clone());
         Ok(log)
     }
 
@@ -135,7 +173,7 @@ impl BrokerState {
                     let dir = partition_dir(&self.config.data_dir, topic_name, pid);
                     match PartitionLog::open(dir, log_cfg.clone()) {
                         Ok(log) => {
-                            self.logs.insert(key.clone(), log);
+                            self.register_log(topic_name.clone(), pid, log);
                         }
                         Err(e) => {
                             tracing::error!(
@@ -179,7 +217,7 @@ impl BrokerState {
             .map(|entry| entry.key().clone())
             .collect();
         for key in to_remove {
-            if let Some((_, log)) = self.logs.remove(&key) {
+            if let Some(log) = self.unregister_log(&key) {
                 let _ = log.delete();
             }
             self.replica_progress.remove(&key);
@@ -1062,8 +1100,8 @@ impl BrokerState {
         None
     }
 
-    pub fn metadata_snapshot(&self) -> ClusterMetadata {
-        self.raft.metadata()
+    pub fn metadata_snapshot(&self) -> Arc<ClusterMetadata> {
+        self.raft.metadata_arc()
     }
 }
 
@@ -1161,6 +1199,7 @@ impl Broker {
             advertised_port,
             raft,
             logs: DashMap::new(),
+            log_lookup: RwLock::new(HashMap::new()),
             groups,
             kip848,
             txns,

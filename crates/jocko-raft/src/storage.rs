@@ -182,6 +182,7 @@ struct StoredSnapshot {
 pub struct MetadataStateMachine {
     raft_dir: PathBuf,
     state: Arc<RwLock<PersistedStateMachine>>,
+    metadata_cache: Arc<RwLock<Arc<ClusterMetadata>>>,
     current_snapshot: Arc<RwLock<Option<StoredSnapshot>>>,
     snapshot_idx: Arc<RwLock<u64>>,
     change_tx: Arc<watch::Sender<u64>>,
@@ -198,11 +199,13 @@ impl MetadataStateMachine {
             PersistedStateMachine::default()
         };
         let initial_ver = persisted.metadata.version;
+        let cached = Arc::new(persisted.metadata.clone());
         let (tx, rx) = watch::channel(initial_ver);
         Ok((
             Self {
                 raft_dir: raft_dir.to_path_buf(),
                 state: Arc::new(RwLock::new(persisted)),
+                metadata_cache: Arc::new(RwLock::new(cached)),
                 current_snapshot: Arc::new(RwLock::new(None)),
                 snapshot_idx: Arc::new(RwLock::new(0)),
                 change_tx: Arc::new(tx),
@@ -211,16 +214,21 @@ impl MetadataStateMachine {
         ))
     }
 
+    /// Return a cheap copy-on-write `Arc` snapshot of the current cluster metadata.
+    pub fn metadata_arc(&self) -> Arc<ClusterMetadata> {
+        Arc::clone(&self.metadata_cache.read())
+    }
+
     pub fn metadata_snapshot(&self) -> ClusterMetadata {
-        self.state.read().metadata.clone()
+        (*self.metadata_cache.read()).as_ref().clone()
     }
 
     pub fn with_metadata<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&ClusterMetadata) -> R,
     {
-        let g = self.state.read();
-        f(&g.metadata)
+        let snap = self.metadata_arc();
+        f(&snap)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -307,6 +315,9 @@ impl RaftStateMachine<TypeConfig> for MetadataStateMachine {
                 };
                 new_version = g.metadata.version;
                 self.persist_state(&g)?;
+                if changed {
+                    *self.metadata_cache.write() = Arc::new(g.metadata.clone());
+                }
                 resp
             };
             if let Some(r) = responder {
@@ -338,6 +349,7 @@ impl RaftStateMachine<TypeConfig> for MetadataStateMachine {
             g.last_membership = meta.last_membership.clone();
             g.metadata = metadata;
             self.persist_state(&g)?;
+            *self.metadata_cache.write() = Arc::new(g.metadata.clone());
         }
         *self.current_snapshot.write() = Some(StoredSnapshot {
             meta: meta.clone(),

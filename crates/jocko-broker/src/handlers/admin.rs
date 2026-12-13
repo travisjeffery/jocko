@@ -840,7 +840,7 @@ pub fn handle_describe_cluster(
         .with_throttle_time_ms(0)
         .with_error_code(0)
         .with_endpoint_type(1)
-        .with_cluster_id(StrBytes::from_string(meta.cluster_id))
+        .with_cluster_id(StrBytes::from_string(meta.cluster_id.clone()))
         .with_controller_id(controller_id.into())
         .with_brokers(brokers)
         .with_cluster_authorized_operations(-2147483648)
@@ -1397,7 +1397,7 @@ pub fn handle_describe_client_quotas(
     let meta = broker.metadata_snapshot();
     let entries: Vec<DescQuotaEntryData> = meta
         .client_quotas
-        .into_iter()
+        .iter()
         .filter(|q| {
             if req.components.is_empty() {
                 return true;
@@ -1415,19 +1415,19 @@ pub fn handle_describe_client_quotas(
         .map(|q| {
             let entity = q
                 .entity
-                .into_iter()
+                .iter()
                 .map(|(k, v)| {
                     DescQuotaEntityData::default()
-                        .with_entity_type(StrBytes::from_string(k))
-                        .with_entity_name(v.map(StrBytes::from_string))
+                        .with_entity_type(StrBytes::from_string(k.clone()))
+                        .with_entity_name(v.as_ref().map(|s| StrBytes::from_string(s.clone())))
                 })
                 .collect();
             let values = q
                 .values
-                .into_iter()
-                .map(|(k, v)| {
+                .iter()
+                .map(|(k, &v)| {
                     ValueData::default()
-                        .with_key(StrBytes::from_string(k))
+                        .with_key(StrBytes::from_string(k.clone()))
                         .with_value(v)
                 })
                 .collect();
