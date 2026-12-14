@@ -23,7 +23,62 @@ Kafka-compatible distributed commit log broker in Rust — single binary, zero Z
 - **Security**: TLS/mTLS (`rustls`), SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`), dynamic Raft-replicated SCRAM credentials, `StandardAuthorizer`-compatible ACLs, and per-user/client-id throughput quotas
 - **Observability & CLI**: Built-in Prometheus `/metrics`, `/healthz`, `/readyz`, structured logs, and admin/produce/consume CLI in the same binary
 
-See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[Configuration & Operations Guide](docs/configuration.md)**, and **[Using Jocko from Go](docs/using-from-go.md)**.
+See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[Benchmarks](docs/benchmarks.md)**, **[Configuration & Operations Guide](docs/configuration.md)**, and **[Using Jocko from Go](docs/using-from-go.md)**.
+
+## Performance & Benchmarks
+
+Jocko ships a reproducible container harness (`bench/`) comparing Jocko against pinned **Apache Kafka 4.0.2** using Apache Kafka's official `kafka-producer-perf-test.sh` and `kafka-consumer-perf-test.sh`. These numbers measure a controlled single-node harness, not production cluster performance — read the caveats below and in **[docs/benchmarks.md](docs/benchmarks.md)** before quoting any figure.
+
+**Test setup (`2026-12-13`, Jocko commit `8b15e99bd9c038a337a79f4e4f011d0b8e4d9cb6`):** Linux `x86_64` host (32 CPUs, load average about 2.4–3.5); single-node `RF=1`, 3 partitions, no compression; one broker running at a time on a private container network, each broker limited to **4 CPUs** and **4 GiB memory** (swap disabled) with `tmpfs` data storage; `0 ms` initial group rebalance delay on both brokers; median of **3 repeats** of **200,000 records** per cell (by end-to-end `Records/s`) after a discarded **20,000-record** warmup, with a fresh consumer group per consume repeat.
+
+### Produce
+
+| Record size | acks | System | Records/s | MB/s | Avg ms | p50 ms | p99 ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 B | 1 | Jocko | 576,369 | 54.97 | 0.86 | 0 | 9 |
+| 100 B | 1 | Apache Kafka 4.0.2 | 554,017 | 52.84 | 5.28 | 3 | 23 |
+| 100 B | all | Jocko | 471,698 | 44.98 | 0.28 | 0 | 2 |
+| 100 B | all | Apache Kafka 4.0.2 | 441,501 | 42.10 | 1.02 | 1 | 4 |
+| 1024 B | 1 | Jocko | 285,714 | 279.02 | 3.13 | 0 | 25 |
+| 1024 B | 1 | Apache Kafka 4.0.2 | 188,324 | 183.91 | 80.22 | 76 | 161 |
+| 1024 B | all | Jocko | 262,467 | 256.32 | 0.20 | 0 | 2 |
+| 1024 B | all | Apache Kafka 4.0.2 | 179,051 | 174.85 | 71.78 | 59 | 206 |
+
+### Consume
+
+Each consume cell reads 200,000 records from the topic populated by the corresponding `(Record size, acks)` produce cell. `Records/s` and `MB/s` are end-to-end (including group join and rebalance in `Rebal ms`), while `Fetch Rec/s` and `Fetch MB/s` measure steady-state fetch throughput excluding rebalance (`kafka-consumer-perf-test.sh` reports throughput only).
+
+| Record size | acks | System | Records/s | MB/s | Fetch Rec/s | Fetch MB/s | Rebal ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 B | 1 | Jocko | 636,054 | 60.66 | 1,372,308 | 130.87 | 169 |
+| 100 B | 1 | Apache Kafka 4.0.2 | 616,695 | 58.81 | 1,293,071 | 123.32 | 170 |
+| 100 B | all | Jocko | 669,294 | 63.83 | 1,419,284 | 135.35 | 158 |
+| 100 B | all | Apache Kafka 4.0.2 | 615,849 | 58.73 | 1,325,503 | 126.41 | 174 |
+| 1024 B | 1 | Jocko | 524,414 | 512.12 | 906,452 | 885.21 | 161 |
+| 1024 B | 1 | Apache Kafka 4.0.2 | 475,069 | 463.93 | 792,407 | 773.84 | 169 |
+| 1024 B | all | Jocko | 529,241 | 516.84 | 909,332 | 888.02 | 158 |
+| 1024 B | all | Apache Kafka 4.0.2 | 493,830 | 482.26 | 860,494 | 840.33 | 173 |
+
+### Key Caveats
+
+- **Single-node, `RF=1`:** Measures a single broker's hot path rather than replication, failover, or multi-broker scaling; with one replica, `acks=all` only waits for the leader.
+- **`tmpfs` storage:** Removes disk and `fsync` cost; real disks change throughput and latency, especially for `acks=all`.
+- **Loopback bridge network:** The load generator shares the same host and private bridge network as the broker rather than a datacenter network.
+- **Rebalance overhead on short 100 B consume runs:** On 200,000-record 100 B runs, one-time group rebalance (about 158–174 ms with `0 ms` initial rebalance delay) is comparable to the fetch duration (~113–158 ms); use `Fetch Rec/s` and `Fetch MB/s` for steady-state fetch throughput.
+
+See **[docs/benchmarks.md#caveats](docs/benchmarks.md#caveats)** for run-to-run variance, producer defaults, and full caveats.
+
+### Reproduce Locally
+
+```bash
+# Run the full Jocko vs Apache Kafka 4.0.2 benchmark matrix (requires Docker or compatible runtime)
+make bench
+
+# Run host-side parser and harness unit tests (no containers)
+make bench-test
+```
+
+See **[docs/benchmarks.md](docs/benchmarks.md)** for methodology, smoke-run flags, and container sizing options.
 
 ## Architecture & Workspace Layout
 
@@ -31,9 +86,11 @@ See the full **[Apache Kafka Compatibility Matrix](docs/compatibility.md)**, **[
 ├── Cargo.toml
 ├── config.example.toml         annotated TOML broker config
 ├── docs/
+│   ├── benchmarks.md           Jocko vs Apache Kafka benchmark methodology, results & caveats
 │   ├── compatibility.md        Kafka wire-protocol & feature parity matrix
 │   ├── configuration.md        build, CLI, config, clustering & security guide
 │   └── using-from-go.md        using Rust Jocko from Go (service, subprocess, FFI)
+├── bench/                      reproducible produce/consume benchmark harness vs Apache Kafka
 ├── _examples/
 │   ├── cluster/                local & Docker Compose 3-node cluster guide
 │   └── clients/                Kafka client usage examples
