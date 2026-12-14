@@ -1045,4 +1045,530 @@ mod tests {
         assert_eq!(idx_len, 4 * index::OFFSET_INDEX_ENTRY_SIZE as u64);
         assert_eq!(tidx_len, 4 * index::TIME_INDEX_ENTRY_SIZE as u64);
     }
+
+    fn write_bytes_at(path: &std::path::Path, offset: u64, bytes: &[u8]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn full_scan_truncates_non_monotonic_and_below_base_offsets() {
+        // Case 1: Batch 0 base_offset (outside CRC32C) corrupted below segment base_offset.
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 1, 1000);
+        drop(log);
+
+        let log_path = segment_log_path(tmp.path(), 0);
+        write_bytes_at(&log_path, 0, &(-10i64).to_be_bytes());
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_start_offset(), 0);
+        assert_eq!(reopened.log_end_offset(), 0);
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+        reopened.set_high_watermark(0);
+
+        // Case 2: Batch 1 base_offset regressed below previous batch's next_offset.
+        let tmp2 = TempDir::new().unwrap();
+        let log2 = PartitionLog::open(tmp2.path(), dense_index_config()).unwrap();
+        let frame_len = append_indexed_batches(&log2, 3, 1000) as u64;
+        drop(log2);
+
+        let log_path2 = segment_log_path(tmp2.path(), 0);
+        write_bytes_at(&log_path2, frame_len, &0i64.to_be_bytes());
+
+        let reopened2 = PartitionLog::open(tmp2.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened2.log_end_offset(), 1);
+        assert_eq!(std::fs::metadata(&log_path2).unwrap().len(), frame_len);
+    }
+
+    #[test]
+    fn closed_segment_truncates_batch_overlapping_successor_base_offset() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        let frame_len = append_indexed_batches(&log, 3, 1000) as u64;
+        log.force_roll_segment().unwrap();
+        append_indexed_batches(&log, 3, 2000);
+        drop(log);
+
+        let _ = std::fs::remove_file(segment_recovery_path(tmp.path(), 0));
+        // Corrupt batch 1's base_offset in closed segment 0 to 100 (> successor base_offset 3).
+        let seg0_path = segment_log_path(tmp.path(), 0);
+        write_bytes_at(&seg0_path, frame_len, &100i64.to_be_bytes());
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(reopened.log_end_offset(), 6);
+        assert_eq!(std::fs::metadata(&seg0_path).unwrap().len(), frame_len);
+
+        // Reads across both segments must remain strictly monotonic and readable.
+        for off in [0, 3, 4, 5] {
+            let res = reopened
+                .read(
+                    off,
+                    1024 * 1024,
+                    IsolationLevel::ReadUncommitted,
+                    false,
+                    true,
+                )
+                .unwrap();
+            assert!(!res.records.is_empty(), "offset {off} must be readable");
+        }
+    }
+
+    #[test]
+    fn corrupt_offset_index_triggers_rebuild_on_checkpointed_and_closed_segments() {
+        // Case 1: Checkpointed active segment with corrupted middle index position (mid-batch and past EOF).
+        for bad_pos in [205u32, 999_999u32] {
+            let tmp = TempDir::new().unwrap();
+            let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+            append_indexed_batches(&log, 6, 1000);
+            log.flush().unwrap();
+            drop(log);
+
+            write_bytes_at(
+                &segment_index_path(tmp.path(), 0),
+                20,
+                &bad_pos.to_be_bytes(),
+            );
+
+            let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+            for off in 0..6 {
+                let r = reopened
+                    .read(
+                        off,
+                        1024 * 1024,
+                        IsolationLevel::ReadUncommitted,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                let mut cur = r.records;
+                let sets = RecordBatchDecoder::decode_all(&mut cur).unwrap();
+                assert_eq!(sets[0].records[0].offset, off);
+            }
+        }
+
+        // Case 2: Closed segment without `.recovery` and corrupted middle `.index` entry.
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 6, 1000);
+        log.force_roll_segment().unwrap();
+        append_indexed_batches(&log, 2, 2000);
+        drop(log);
+
+        std::fs::remove_file(segment_recovery_path(tmp.path(), 0)).unwrap();
+        write_bytes_at(
+            &segment_index_path(tmp.path(), 0),
+            20,
+            &205u32.to_be_bytes(),
+        );
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        for off in 0..8 {
+            let r = reopened
+                .read(
+                    off,
+                    1024 * 1024,
+                    IsolationLevel::ReadUncommitted,
+                    false,
+                    true,
+                )
+                .unwrap();
+            let mut cur = r.records;
+            let sets = RecordBatchDecoder::decode_all(&mut cur).unwrap();
+            assert_eq!(sets[0].records[0].offset, off);
+        }
+    }
+
+    #[test]
+    fn corrupt_or_torn_timeindex_triggers_rebuild_on_checkpointed_and_closed_segments() {
+        // Case 1: Corrupted `.timeindex` on checkpointed segment.
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 5, 1000);
+        log.flush().unwrap();
+        drop(log);
+
+        let tidx_path = tmp.path().join("00000000000000000000.timeindex");
+        write_bytes_at(&tidx_path, 8, &4u32.to_be_bytes());
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        assert_eq!(
+            reopened
+                .list_offsets(1000, IsolationLevel::ReadUncommitted)
+                .unwrap()
+                .0,
+            0
+        );
+
+        // Case 2: Torn `.index` and `.timeindex` on closed segment without `.recovery`.
+        let tmp2 = TempDir::new().unwrap();
+        let log2 = PartitionLog::open(tmp2.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log2, 5, 1000);
+        log2.force_roll_segment().unwrap();
+        append_indexed_batches(&log2, 2, 2000);
+        drop(log2);
+
+        let idx2 = segment_index_path(tmp2.path(), 0);
+        let tidx2 = tmp2.path().join("00000000000000000000.timeindex");
+        let _ = std::fs::remove_file(segment_recovery_path(tmp2.path(), 0));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&idx2)
+            .unwrap()
+            .set_len(13)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tidx2)
+            .unwrap()
+            .set_len(7)
+            .unwrap();
+
+        let reopened2 = PartitionLog::open(tmp2.path(), dense_index_config()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&idx2).unwrap().len(),
+            5 * index::OFFSET_INDEX_ENTRY_SIZE as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&tidx2).unwrap().len(),
+            5 * index::TIME_INDEX_ENTRY_SIZE as u64
+        );
+        assert_eq!(
+            reopened2
+                .list_offsets(1002, IsolationLevel::ReadUncommitted)
+                .unwrap()
+                .0,
+            2
+        );
+    }
+
+    #[test]
+    fn zero_byte_log_clears_stale_indexes_on_open() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        append_indexed_batches(&log, 5, 1000);
+        log.flush().unwrap();
+        drop(log);
+
+        // Simulate crash leaving 0-byte `.log` alongside stale non-empty `.index`/`.timeindex`.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(segment_log_path(tmp.path(), 0))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        let reopened = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        for (i, pad) in [90usize, 110, 100, 100, 100].into_iter().enumerate() {
+            let val = vec![b'y'; pad];
+            let batch = encode_simple_batch(
+                &[(Some(b"k"), Some(val.as_slice()))],
+                2000 + i as i64 * 10,
+                Compression::None,
+            )
+            .unwrap();
+            reopened.append_client_batches(&batch, 1, true).unwrap();
+        }
+        reopened.flush().unwrap();
+        drop(reopened);
+
+        let verified = PartitionLog::open(tmp.path(), dense_index_config()).unwrap();
+        for off in 0..5 {
+            let r = verified
+                .read(
+                    off,
+                    1024 * 1024,
+                    IsolationLevel::ReadUncommitted,
+                    false,
+                    true,
+                )
+                .unwrap();
+            let mut cur = r.records;
+            let sets = RecordBatchDecoder::decode_all(&mut cur).unwrap();
+            assert_eq!(sets[0].records[0].offset, off);
+        }
+    }
+
+    #[test]
+    fn delete_records_persists_log_start_offset_and_read_committed_isolation_across_restart() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Aborted txn at offsets 0..=1, followed by live records at 2..=4.
+        let txn_b = make_idempotent_batch(7, 0, 0, true, &[(b"kt", Some(b"aborted"))], 1000);
+        log.append_client_batches(&txn_b, 1, true).unwrap();
+        log.append_control_batch(1, 7, 0, false, 1, true).unwrap();
+        for i in 0..3i64 {
+            let b = encode_simple_batch(
+                &[(Some(b"k"), Some(format!("live-{i}").as_bytes()))],
+                2000 + i * 10,
+                Compression::None,
+            )
+            .unwrap();
+            log.append_client_batches(&b, 1, true).unwrap();
+        }
+        assert_eq!(log.delete_records_before(2).unwrap(), 2);
+        drop(log);
+
+        let reopened = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        assert_eq!(reopened.log_start_offset(), 2);
+        assert_eq!(
+            reopened
+                .list_offsets(EARLIEST_TIMESTAMP, IsolationLevel::ReadCommitted)
+                .unwrap()
+                .0,
+            2
+        );
+        assert!(matches!(
+            reopened.read(0, 1024 * 1024, IsolationLevel::ReadCommitted, false, true),
+            Err(StorageError::OffsetOutOfRange { earliest: 2, .. })
+        ));
+        // Timestamp lookup for an earlier timestamp must not return deleted offsets below log_start_offset.
+        assert_eq!(
+            reopened
+                .list_offsets(1000, IsolationLevel::ReadCommitted)
+                .unwrap()
+                .0,
+            2
+        );
+    }
+
+    #[test]
+    fn truncate_below_log_start_offset_clamps_start_without_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        append_indexed_batches(&log, 6, 1000);
+        assert_eq!(log.delete_records_before(4).unwrap(), 4);
+
+        log.truncate_to(2).unwrap();
+        assert_eq!(log.log_end_offset(), 2);
+        assert_eq!(log.log_start_offset(), 2);
+        log.set_high_watermark(2);
+        assert_eq!(log.high_watermark(), 2);
+    }
+
+    #[test]
+    fn truncate_mid_batch_preserves_surviving_batch_producer_state() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        let multi = make_idempotent_batch(
+            42,
+            0,
+            0,
+            false,
+            &[
+                (b"k0", Some(b"v0")),
+                (b"k1", Some(b"v1")),
+                (b"k2", Some(b"v2")),
+            ],
+            1000,
+        );
+        let r0 = log.append_client_batches(&multi, 1, true).unwrap();
+        assert_eq!((r0.base_offset, r0.last_offset), (0, 2));
+
+        // Truncating at offset 1 keeps the straddling batch [0..=2], so producer state must retain it too.
+        log.truncate_to(1).unwrap();
+        assert_eq!(log.log_end_offset(), 3);
+
+        let dup = log.append_client_batches(&multi, 1, true).unwrap();
+        assert!(dup.duplicate);
+        assert_eq!((dup.base_offset, dup.last_offset), (0, 2));
+        assert_eq!(log.log_end_offset(), 3);
+
+        drop(log);
+        let reopened = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        let dup_after = reopened.append_client_batches(&multi, 1, true).unwrap();
+        assert!(dup_after.duplicate);
+        assert_eq!(reopened.log_end_offset(), 3);
+    }
+
+    #[test]
+    fn multi_batch_produce_validates_consecutive_and_rejects_intra_request_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Seed existing producer 42 at seq=0.
+        let b0 = make_idempotent_batch(42, 0, 0, false, &[(b"k0", Some(b"v0"))], 1000);
+        log.append_client_batches(&b0, 1, true).unwrap();
+
+        // Valid consecutive multi-batch payload [seq=1, seq=2] must succeed.
+        let b1 = make_idempotent_batch(42, 0, 1, false, &[(b"k1", Some(b"v1"))], 1001);
+        let b2 = make_idempotent_batch(42, 0, 2, false, &[(b"k2", Some(b"v2"))], 1002);
+        let mut combined = [b1.as_ref(), b2.as_ref()].concat();
+        let res = log
+            .append_client_batches_mut(&mut combined, 1, true)
+            .unwrap();
+        assert!(!res.duplicate);
+        assert_eq!(
+            (res.base_offset, res.last_offset, res.record_count),
+            (1, 2, 2)
+        );
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Retrying the exact multi-batch payload [seq=1, seq=2] returns duplicate without growing log.
+        let mut combined_dup = [b1.as_ref(), b2.as_ref()].concat();
+        let dup = log
+            .append_client_batches_mut(&mut combined_dup, 1, true)
+            .unwrap();
+        assert!(dup.duplicate);
+        assert_eq!((dup.base_offset, dup.last_offset), (1, 2));
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Fresh producer sending intra-request duplicate [seq=0, seq=0] must be rejected atomically.
+        let f0 = make_idempotent_batch(99, 0, 0, false, &[(b"f0", Some(b"v0"))], 1003);
+        let mut fresh_dup = [f0.as_ref(), f0.as_ref()].concat();
+        let err = log
+            .append_client_batches_mut(&mut fresh_dup, 1, true)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::OutOfOrderSequenceNumber {
+                expected: 1,
+                actual: 0
+            }
+        ));
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Mixed committed-duplicate + fresh [seq=2, seq=3] must not silently drop seq=3.
+        let b3 = make_idempotent_batch(42, 0, 3, false, &[(b"k3", Some(b"v3"))], 1004);
+        let mut mixed = [b2.as_ref(), b3.as_ref()].concat();
+        assert!(matches!(
+            log.append_client_batches_mut(&mut mixed, 1, true),
+            Err(StorageError::OutOfOrderSequenceNumber { .. })
+        ));
+        assert_eq!(log.log_end_offset(), 3);
+
+        // Group-commit vectored path applies the same multi-batch validation rules.
+        let b4 = make_idempotent_batch(42, 0, 4, false, &[(b"k4", Some(b"v4"))], 1005);
+        let mut gc_ok_buf = [b3.as_ref(), b4.as_ref()].concat();
+        let mut gc_ok_items: Vec<&mut [u8]> = vec![&mut gc_ok_buf];
+        let mut gc_res = Vec::new();
+        log.append_client_batches_group_mut(&mut gc_ok_items, 1, true, &mut gc_res);
+        assert_eq!(gc_res.len(), 1);
+        let ok = gc_res[0].as_ref().unwrap();
+        assert!(!ok.duplicate);
+        assert_eq!((ok.base_offset, ok.last_offset, ok.record_count), (3, 4, 2));
+        assert_eq!(log.log_end_offset(), 5);
+
+        let f1 = make_idempotent_batch(100, 0, 0, false, &[(b"g0", Some(b"v0"))], 1006);
+        let mut gc_dup_buf = [f1.as_ref(), f1.as_ref()].concat();
+        let mut gc_dup_items: Vec<&mut [u8]> = vec![&mut gc_dup_buf];
+        let mut gc_dup_res = Vec::new();
+        log.append_client_batches_group_mut(&mut gc_dup_items, 1, true, &mut gc_dup_res);
+        assert!(matches!(
+            gc_dup_res[0],
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert_eq!(log.log_end_offset(), 5);
+    }
+
+    #[test]
+    fn compaction_mid_swap_stale_checkpoint_or_index_recovers() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LogConfig {
+            cleanup_policy: CleanupPolicy::Compact,
+            delete_retention_ms: 0,
+            index_interval_bytes: 1,
+            ..LogConfig::default()
+        };
+        let log = PartitionLog::open(tmp.path(), cfg.clone()).unwrap();
+        for i in 0..6i64 {
+            let val = format!("val-{i}-{}", "x".repeat(64));
+            let b = encode_simple_batch(
+                &[(Some(b"same-key"), Some(val.as_bytes()))],
+                1000 + i * 10,
+                Compression::None,
+            )
+            .unwrap();
+            log.append_client_batches(&b, 1, true).unwrap();
+        }
+        log.force_roll_segment().unwrap();
+        let tail =
+            encode_simple_batch(&[(Some(b"tail"), Some(b"v"))], 2000, Compression::None).unwrap();
+        log.append_client_batches(&tail, 1, true).unwrap();
+        log.flush().unwrap();
+
+        // Snapshot the pre-compaction `.index` and `.recovery` so we can simulate a crash
+        // right after swapping `.log` during compaction.
+        let idx_path = segment_index_path(tmp.path(), 0);
+        let rcp_path = segment_recovery_path(tmp.path(), 0);
+        let pre_compact_idx = std::fs::read(&idx_path).unwrap();
+        let pre_compact_rcp = std::fs::read(&rcp_path).unwrap();
+
+        let stats = log.run_maintenance().unwrap();
+        assert_eq!(stats.segments_compacted, 1);
+        drop(log);
+
+        // Simulate crash mid-swap: compacted `.log` is on disk, paired with stale pre-compaction `.index`
+        // (and no `.recovery`, because cleaner removes `.recovery` before swapping `.log`).
+        let _ = std::fs::remove_file(&rcp_path);
+        std::fs::write(&idx_path, &pre_compact_idx).unwrap();
+        let reopened = PartitionLog::open(tmp.path(), cfg.clone()).unwrap();
+        let r = reopened
+            .read(5, 1024 * 1024, IsolationLevel::ReadUncommitted, false, true)
+            .unwrap();
+        let mut cur = r.records;
+        let sets = RecordBatchDecoder::decode_all(&mut cur).unwrap();
+        assert_eq!(sets[0].records[0].offset, 5);
+        drop(reopened);
+
+        // Even if an old `.recovery` survived alongside the compacted `.log`, its length/CRC mismatch
+        // must invalidate fast checkpoint recovery and rebuild consistent indexes.
+        std::fs::write(&rcp_path, &pre_compact_rcp).unwrap();
+        std::fs::write(&idx_path, &pre_compact_idx).unwrap();
+        let reopened2 = PartitionLog::open(tmp.path(), cfg).unwrap();
+        let r2 = reopened2
+            .read(5, 1024 * 1024, IsolationLevel::ReadUncommitted, false, true)
+            .unwrap();
+        let mut cur2 = r2.records;
+        let sets2 = RecordBatchDecoder::decode_all(&mut cur2).unwrap();
+        assert_eq!(sets2[0].records[0].offset, 5);
+    }
+
+    #[test]
+    fn legacy_producer_state_without_snapshot_offset_replays_unsnapshotted_tail() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        let b0 = make_idempotent_batch(77, 0, 0, false, &[(b"k0", Some(b"v0"))], 1000);
+        log.append_client_batches(&b0, 1, true).unwrap();
+        log.flush().unwrap();
+        drop(log);
+
+        // Strip `snapshot_offset` to simulate a legacy snapshot file.
+        let ps_path = tmp.path().join("producer-state.json");
+        let mut obj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ps_path).unwrap()).unwrap();
+        obj.as_object_mut().unwrap().remove("snapshot_offset");
+        std::fs::write(&ps_path, serde_json::to_vec(&obj).unwrap()).unwrap();
+
+        // Append seq=1 without flushing (simulating crash before next snapshot).
+        let log2 = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        let b1 = make_idempotent_batch(77, 0, 1, false, &[(b"k1", Some(b"v1"))], 1001);
+        assert_eq!(
+            log2.append_client_batches(&b1, 1, true)
+                .unwrap()
+                .base_offset,
+            1
+        );
+        drop(log2);
+
+        // Reopen must replay seq=1 from the tail and deduplicate a retry.
+        let log3 = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+        let retry = log3.append_client_batches(&b1, 1, true).unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.base_offset, 1);
+        assert_eq!(log3.log_end_offset(), 2);
+    }
 }

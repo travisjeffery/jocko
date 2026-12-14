@@ -1,4 +1,6 @@
+use crate::batch::RECORD_BATCH_HEADER_SIZE;
 use crate::error::Result;
+use crc32c::crc32c_append;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,7 @@ pub struct OffsetIndex {
     path: PathBuf,
     base_offset: i64,
     entries: Vec<OffsetIndexEntry>,
+    had_torn_tail: bool,
     file: BufWriter<File>,
 }
 
@@ -49,8 +52,10 @@ impl OffsetIndex {
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)?;
         let valid_len = (raw.len() / OFFSET_INDEX_ENTRY_SIZE) * OFFSET_INDEX_ENTRY_SIZE;
-        if valid_len != raw.len() {
+        let had_torn_tail = valid_len != raw.len();
+        if had_torn_tail {
             file.set_len(valid_len as u64)?;
+            file.sync_data()?;
             file.seek(SeekFrom::End(0))?;
         }
 
@@ -69,6 +74,7 @@ impl OffsetIndex {
             path,
             base_offset,
             entries,
+            had_torn_tail,
             file: BufWriter::with_capacity(INDEX_WRITE_BUF_BYTES, file),
         })
     }
@@ -117,7 +123,54 @@ impl OffsetIndex {
 
     pub fn clear(&mut self) -> Result<()> {
         self.entries.clear();
+        self.had_torn_tail = false;
         self.rewrite()
+    }
+
+    pub(crate) fn had_torn_tail(&self) -> bool {
+        self.had_torn_tail
+    }
+
+    pub(crate) fn entries(&self) -> &[OffsetIndexEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn checksum(&self) -> u32 {
+        let mut crc = 0u32;
+        let mut buf = [0u8; OFFSET_INDEX_ENTRY_SIZE];
+        for e in &self.entries {
+            buf[0..4].copy_from_slice(&e.relative_offset.to_be_bytes());
+            buf[4..8].copy_from_slice(&e.position.to_be_bytes());
+            crc = crc32c_append(crc, &buf);
+        }
+        crc
+    }
+
+    /// Verify monotonicity and bounds of all loaded entries against a segment log of length
+    /// `max_log_pos` whose highest relative offset is `max_rel_offset`.
+    pub(crate) fn is_structurally_valid(&self, max_rel_offset: u32, max_log_pos: u64) -> bool {
+        if self.had_torn_tail {
+            return false;
+        }
+        let mut prev: Option<OffsetIndexEntry> = None;
+        for &e in &self.entries {
+            if e.relative_offset > max_rel_offset {
+                return false;
+            }
+            if (e.position as u64)
+                .checked_add(RECORD_BATCH_HEADER_SIZE as u64)
+                .is_none_or(|end| end > max_log_pos)
+            {
+                return false;
+            }
+            if let Some(p) = prev
+                && (e.relative_offset <= p.relative_offset || e.position <= p.position)
+            {
+                return false;
+            }
+            prev = Some(e);
+        }
+        true
     }
 
     fn rewrite(&mut self) -> Result<()> {
@@ -158,6 +211,7 @@ pub struct TimeIndex {
     path: PathBuf,
     base_offset: i64,
     entries: Vec<TimeIndexEntry>,
+    had_torn_tail: bool,
     file: BufWriter<File>,
 }
 
@@ -173,8 +227,10 @@ impl TimeIndex {
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)?;
         let valid_len = (raw.len() / TIME_INDEX_ENTRY_SIZE) * TIME_INDEX_ENTRY_SIZE;
-        if valid_len != raw.len() {
+        let had_torn_tail = valid_len != raw.len();
+        if had_torn_tail {
             file.set_len(valid_len as u64)?;
+            file.sync_data()?;
             file.seek(SeekFrom::End(0))?;
         }
 
@@ -195,6 +251,7 @@ impl TimeIndex {
             path,
             base_offset,
             entries,
+            had_torn_tail,
             file: BufWriter::with_capacity(INDEX_WRITE_BUF_BYTES, file),
         })
     }
@@ -249,7 +306,51 @@ impl TimeIndex {
 
     pub fn clear(&mut self) -> Result<()> {
         self.entries.clear();
+        self.had_torn_tail = false;
         self.rewrite()
+    }
+
+    pub(crate) fn had_torn_tail(&self) -> bool {
+        self.had_torn_tail
+    }
+
+    pub(crate) fn entries(&self) -> &[TimeIndexEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn checksum(&self) -> u32 {
+        let mut crc = 0u32;
+        let mut buf = [0u8; TIME_INDEX_ENTRY_SIZE];
+        for e in &self.entries {
+            buf[0..8].copy_from_slice(&e.timestamp.to_be_bytes());
+            buf[8..12].copy_from_slice(&e.relative_offset.to_be_bytes());
+            crc = crc32c_append(crc, &buf);
+        }
+        crc
+    }
+
+    /// Verify monotonicity and bounds of all loaded timestamp index entries.
+    pub(crate) fn is_structurally_valid(&self, max_rel_offset: u32) -> bool {
+        if self.had_torn_tail {
+            return false;
+        }
+        let mut prev: Option<TimeIndexEntry> = None;
+        for &e in &self.entries {
+            if e.timestamp < 0 || e.relative_offset > max_rel_offset {
+                return false;
+            }
+            if let Some(p) = prev
+                && (e.timestamp <= p.timestamp || e.relative_offset <= p.relative_offset)
+            {
+                return false;
+            }
+            prev = Some(e);
+        }
+        true
     }
 
     fn rewrite(&mut self) -> Result<()> {

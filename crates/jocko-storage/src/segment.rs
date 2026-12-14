@@ -16,16 +16,46 @@ pub const INDEX_SUFFIX: &str = ".index";
 pub const TIMEINDEX_SUFFIX: &str = ".timeindex";
 pub const RECOVERY_SUFFIX: &str = ".recovery";
 
-/// Magic header of a `.recovery` checkpoint sidecar (version 1).
-const RECOVERY_MAGIC: &[u8; 8] = b"JSGRCP01";
-/// Fixed checkpoint size: magic, seven 8-byte fields, then a CRC32C of all preceding bytes.
-const RECOVERY_LEN: usize = 8 + 7 * 8 + 4;
+/// Magic header of a `.recovery` checkpoint sidecar (version 2, includes index checksums).
+const RECOVERY_MAGIC: &[u8; 8] = b"JSGRCP02";
+/// Fixed checkpoint size: magic, seven 8-byte fields, two 4-byte index CRCs, then a CRC32C of all preceding bytes.
+const RECOVERY_LEN: usize = 8 + 7 * 8 + 2 * 4 + 4;
+
+/// Durably fsync a directory so newly created or renamed file entries survive power loss.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    match File::open(dir) {
+        Ok(d) => match d.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Unsupported
+                ) || e.raw_os_error() == Some(libc::EINVAL)
+                    || e.raw_os_error() == Some(libc::EBADF)
+                    || e.raw_os_error() == Some(libc::EROFS) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// Segment state captured at the last successful [`Segment::flush`].
 ///
 /// The checkpoint is written only after the log and both indexes are synced, so a
-/// checkpoint whose recorded sizes still match the files on disk proves the segment
-/// reached that state cleanly and its body does not need a full CRC rescan on reopen.
+/// checkpoint whose recorded sizes and index checksums still match the files on disk proves
+/// the segment reached that state cleanly and its body does not need a full CRC rescan on reopen.
 #[derive(Debug, Clone, Copy)]
 struct RecoveryCheckpoint {
     size_bytes: u64,
@@ -35,6 +65,8 @@ struct RecoveryCheckpoint {
     bytes_since_last_index: u64,
     index_bytes: u64,
     timeindex_bytes: u64,
+    index_crc: u32,
+    timeindex_crc: u32,
 }
 
 /// Segment state recovered without scanning batch bodies.
@@ -57,6 +89,8 @@ fn read_checkpoint(path: &Path) -> Option<RecoveryCheckpoint> {
         return None;
     }
     let field = |idx: usize| -> Option<[u8; 8]> { raw[8 + idx * 8..16 + idx * 8].try_into().ok() };
+    let index_crc = u32::from_be_bytes(raw[64..68].try_into().ok()?);
+    let timeindex_crc = u32::from_be_bytes(raw[68..72].try_into().ok()?);
     Some(RecoveryCheckpoint {
         size_bytes: u64::from_be_bytes(field(0)?),
         next_offset: i64::from_be_bytes(field(1)?),
@@ -65,6 +99,8 @@ fn read_checkpoint(path: &Path) -> Option<RecoveryCheckpoint> {
         bytes_since_last_index: u64::from_be_bytes(field(4)?),
         index_bytes: u64::from_be_bytes(field(5)?),
         timeindex_bytes: u64::from_be_bytes(field(6)?),
+        index_crc,
+        timeindex_crc,
     })
 }
 
@@ -228,11 +264,23 @@ impl Segment {
         let mut has_checkpoint = false;
         let mut batch_spans: Option<Vec<BatchSpan>> = None;
 
+        let successor_base = Self::find_successor_base_offset(dir, base_offset);
+
         if file_len == 0 {
             let _ = fs::remove_file(&recovery_path);
+            // Clear any stale or torn index sidecars left behind if a crash happened between
+            // truncating/removing `.log` and clearing/removing `.index`/`.timeindex`.
+            if !offset_index.is_empty() || offset_index.had_torn_tail() {
+                offset_index.clear()?;
+                offset_index.flush()?;
+            }
+            if !time_index.is_empty() || time_index.had_torn_tail() {
+                time_index.clear()?;
+                time_index.flush()?;
+            }
             batch_spans = Some(Vec::new());
         } else if let Some(fast) = Self::try_fast_recovery(
-            dir,
+            successor_base,
             base_offset,
             &mut file,
             file_len,
@@ -281,6 +329,16 @@ impl Segment {
                 }
                 match parse_batch_v2_header(&slice[..total_len], true) {
                     Ok(meta) => {
+                        if meta.base_offset < next_offset {
+                            tracing::warn!(
+                                "corrupt non-monotonic batch in {:?} at byte {}: base_offset={} < expected>={}; truncating",
+                                log_path,
+                                pos,
+                                meta.base_offset,
+                                next_offset
+                            );
+                            break;
+                        }
                         let Some(batch_last) =
                             meta.base_offset.checked_add(meta.last_offset_delta as i64)
                         else {
@@ -299,6 +357,18 @@ impl Segment {
                             );
                             break;
                         };
+                        if let Some(sb) = successor_base
+                            && batch_next > sb
+                        {
+                            tracing::warn!(
+                                "corrupt batch in {:?} at byte {}: next_offset={} exceeds successor base_offset={}; truncating",
+                                log_path,
+                                pos,
+                                batch_next,
+                                sb
+                            );
+                            break;
+                        }
                         if pos == 0 || bytes_since_last_index >= index_interval_bytes {
                             offset_index.append(meta.base_offset, pos as u64)?;
                             time_index.maybe_append(meta.max_timestamp, batch_last)?;
@@ -338,6 +408,7 @@ impl Segment {
 
             if valid_pos < file_len {
                 file.set_len(valid_pos)?;
+                file.sync_data()?;
             }
             offset_index.flush()?;
             time_index.flush()?;
@@ -367,21 +438,24 @@ impl Segment {
         })
     }
 
-    /// Whether a segment with a higher base offset exists in `dir`, which makes
-    /// this segment closed (no longer appended to except after truncation).
-    fn has_successor(dir: &Path, base_offset: i64) -> bool {
+    /// Return the smallest successor segment base offset in `dir`, if any, which makes
+    /// this segment closed (no longer appended to except after truncation) and upper-bounds
+    /// its valid `next_offset`.
+    fn find_successor_base_offset(dir: &Path, base_offset: i64) -> Option<i64> {
         let Ok(entries) = fs::read_dir(dir) else {
-            return false;
+            return None;
         };
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            name.strip_suffix(LOG_SUFFIX)
-                .and_then(|stem| stem.parse::<i64>().ok())
-                .is_some_and(|other| other > base_offset)
-        })
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                name.strip_suffix(LOG_SUFFIX)?
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&other| other > base_offset)
+            })
+            .min()
     }
 
     /// CRC-validate the batches in `file[tail_pos..file_len]` and confirm they form
@@ -443,6 +517,7 @@ impl Segment {
 
     /// Validate a persisted `.recovery` checkpoint against the segment files on disk.
     fn try_checkpoint_recovery(
+        successor_base: Option<i64>,
         base_offset: i64,
         file: &mut File,
         file_len: u64,
@@ -453,6 +528,9 @@ impl Segment {
         let Some(cp) = read_checkpoint(recovery_path) else {
             return Ok(None);
         };
+        if successor_base.is_some_and(|sb| cp.next_offset > sb) {
+            return Ok(None);
+        }
         let index_bytes = fs::metadata(offset_index.path())
             .map(|m| m.len())
             .unwrap_or(0);
@@ -463,6 +541,14 @@ impl Segment {
             || cp.next_offset <= base_offset
             || cp.index_bytes != index_bytes
             || cp.timeindex_bytes != timeindex_bytes
+        {
+            return Ok(None);
+        }
+        let max_rel = u32::try_from((cp.next_offset - 1) - base_offset).unwrap_or(u32::MAX);
+        if !offset_index.is_structurally_valid(max_rel, file_len)
+            || !time_index.is_structurally_valid(max_rel)
+            || offset_index.checksum() != cp.index_crc
+            || time_index.checksum() != cp.timeindex_crc
         {
             return Ok(None);
         }
@@ -480,14 +566,26 @@ impl Segment {
     }
 
     /// Recover a closed segment without a usable checkpoint by walking only the
-    /// fixed-size batch headers, skipping over batch bodies, then CRC-validating
-    /// the tail from the last indexed position to EOF.
+    /// fixed-size batch headers, verifying every loaded `.index` and `.timeindex`
+    /// entry against the visited headers, then CRC-validating the tail from the
+    /// last indexed position to EOF.
     fn recover_closed_headers(
+        successor_base: i64,
         base_offset: i64,
         file: &mut File,
         file_len: u64,
         offset_index: &OffsetIndex,
+        time_index: &TimeIndex,
     ) -> Result<Option<FastRecovery>> {
+        if offset_index.had_torn_tail() || time_index.had_torn_tail() {
+            return Ok(None);
+        }
+        let idx_entries = offset_index.entries();
+        let tidx_entries = time_index.entries();
+        let mut idx_cursor = 0usize;
+        let mut tidx_cursor = 0usize;
+        let mut saw_nonneg_ts_at_indexed_pos = false;
+
         let mut header = [0u8; RECORD_BATCH_HEADER_SIZE];
         let mut pos = 0u64;
         let mut next_offset = base_offset;
@@ -526,10 +624,33 @@ impl Segment {
             let Some(batch_next) = batch_last.checked_add(1) else {
                 return Ok(None);
             };
+            if batch_next > successor_base {
+                return Ok(None);
+            }
             let total_len = BATCH_PREFIX_SIZE as u64 + batch_len as u64;
             if total_len > file_len - pos {
                 return Ok(None);
             }
+
+            // Verify every offset-index and time-index entry matches an exact visited batch.
+            if !Self::advance_offset_index_cursor(
+                idx_entries,
+                &mut idx_cursor,
+                pos,
+                base_offset,
+                batch_base,
+                batch_max_ts,
+                &mut saw_nonneg_ts_at_indexed_pos,
+            ) || !Self::advance_time_index_cursor(
+                tidx_entries,
+                &mut tidx_cursor,
+                base_offset,
+                batch_last,
+                batch_max_ts,
+            ) {
+                return Ok(None);
+            }
+
             if batch_max_ts > max_timestamp {
                 max_timestamp = batch_max_ts;
                 max_timestamp_offset = batch_last;
@@ -540,6 +661,20 @@ impl Segment {
                 break offset_index.lookup(batch_last);
             }
         };
+
+        if idx_cursor != idx_entries.len() || tidx_cursor != tidx_entries.len() {
+            return Ok(None);
+        }
+        let max_rel = u32::try_from((next_offset - 1) - base_offset).unwrap_or(u32::MAX);
+        if !offset_index.is_structurally_valid(max_rel, file_len)
+            || !time_index.is_structurally_valid(max_rel)
+        {
+            return Ok(None);
+        }
+        if saw_nonneg_ts_at_indexed_pos && time_index.is_empty() {
+            return Ok(None);
+        }
+
         // The last indexed position must land on a batch boundary the header
         // walk actually visited, which `validate_tail` confirms by parsing the
         // chain from there to the expected next offset.
@@ -555,6 +690,58 @@ impl Segment {
         }))
     }
 
+    fn advance_offset_index_cursor(
+        entries: &[crate::index::OffsetIndexEntry],
+        cursor: &mut usize,
+        pos: u64,
+        base_offset: i64,
+        batch_base: i64,
+        batch_max_ts: i64,
+        saw_nonneg_ts: &mut bool,
+    ) -> bool {
+        let Some(&entry) = entries.get(*cursor) else {
+            return true;
+        };
+        let entry_pos = entry.position as u64;
+        if entry_pos < pos {
+            return false;
+        }
+        if entry_pos == pos {
+            let expected_rel = u32::try_from(batch_base - base_offset).unwrap_or(u32::MAX);
+            if entry.relative_offset != expected_rel {
+                return false;
+            }
+            if batch_max_ts >= 0 {
+                *saw_nonneg_ts = true;
+            }
+            *cursor += 1;
+        }
+        true
+    }
+
+    fn advance_time_index_cursor(
+        entries: &[crate::index::TimeIndexEntry],
+        cursor: &mut usize,
+        base_offset: i64,
+        batch_last: i64,
+        batch_max_ts: i64,
+    ) -> bool {
+        let Some(&entry) = entries.get(*cursor) else {
+            return true;
+        };
+        let batch_last_rel = u32::try_from(batch_last - base_offset).unwrap_or(u32::MAX);
+        if batch_last_rel > entry.relative_offset {
+            return false;
+        }
+        if batch_last_rel == entry.relative_offset {
+            if entry.timestamp != batch_max_ts {
+                return false;
+            }
+            *cursor += 1;
+        }
+        true
+    }
+
     /// Recover segment state without reading batch bodies, or return `None` to
     /// fall back to a full scan. Fast recovery needs a populated offset index and
     /// either a checkpoint matching the files exactly (clean shutdown or flush),
@@ -563,7 +750,7 @@ impl Segment {
     /// tail still falls back to the full scan, which truncates it.
     #[allow(clippy::too_many_arguments)]
     fn try_fast_recovery(
-        dir: &Path,
+        successor_base: Option<i64>,
         base_offset: i64,
         file: &mut File,
         file_len: u64,
@@ -571,10 +758,11 @@ impl Segment {
         time_index: &TimeIndex,
         recovery_path: &Path,
     ) -> Result<Option<FastRecovery>> {
-        if offset_index.is_empty() {
+        if offset_index.is_empty() || offset_index.had_torn_tail() || time_index.had_torn_tail() {
             return Ok(None);
         }
         if let Some(fast) = Self::try_checkpoint_recovery(
+            successor_base,
             base_offset,
             file,
             file_len,
@@ -586,10 +774,10 @@ impl Segment {
         }
         // Without a matching checkpoint, an active segment must be fully
         // scanned. A closed segment may still use the header walk.
-        if !Self::has_successor(dir, base_offset) {
+        let Some(sb) = successor_base else {
             return Ok(None);
-        }
-        Self::recover_closed_headers(base_offset, file, file_len, offset_index)
+        };
+        Self::recover_closed_headers(sb, base_offset, file, file_len, offset_index, time_index)
     }
 
     /// Remove the on-disk checkpoint once, when the segment first changes after
@@ -610,6 +798,8 @@ impl Segment {
             bytes_since_last_index: self.bytes_since_last_index,
             index_bytes: fs::metadata(self.offset_index.path())?.len(),
             timeindex_bytes: fs::metadata(self.time_index.path())?.len(),
+            index_crc: self.offset_index.checksum(),
+            timeindex_crc: self.time_index.checksum(),
         };
         let mut raw = Vec::with_capacity(RECOVERY_LEN);
         raw.extend_from_slice(RECOVERY_MAGIC);
@@ -624,6 +814,8 @@ impl Segment {
         ] {
             raw.extend_from_slice(&value);
         }
+        raw.extend_from_slice(&cp.index_crc.to_be_bytes());
+        raw.extend_from_slice(&cp.timeindex_crc.to_be_bytes());
         let crc = crc32c(&raw);
         raw.extend_from_slice(&crc.to_be_bytes());
 
@@ -636,6 +828,9 @@ impl Segment {
             tmp.sync_data()?;
         }
         fs::rename(&tmp_path, &self.recovery_path)?;
+        if let Some(dir) = self.recovery_path.parent() {
+            sync_dir(dir)?;
+        }
         self.has_checkpoint = true;
         Ok(())
     }
@@ -644,17 +839,34 @@ impl Segment {
     pub fn append(&mut self, frame: &[u8], meta: &BatchMeta) -> Result<u64> {
         self.invalidate_checkpoint();
         let position = self.size_bytes;
+        let prev_next_offset = self.next_offset;
+        let prev_bytes_since_index = self.bytes_since_last_index;
         if !self.cursor_at_end {
             (&*self.file).seek(SeekFrom::Start(position))?;
         }
         self.cursor_at_end = false;
-        (&*self.file).write_all(frame)?;
+        if let Err(e) = (&*self.file).write_all(frame) {
+            let _ = self.file.set_len(position);
+            return Err(e.into());
+        }
         self.cursor_at_end = true;
 
         if position == 0 || self.bytes_since_last_index >= self.index_interval_bytes {
-            self.offset_index.append(meta.base_offset, position)?;
-            self.time_index
-                .maybe_append(meta.max_timestamp, meta.last_offset())?;
+            let idx_res = self
+                .offset_index
+                .append(meta.base_offset, position)
+                .and_then(|()| {
+                    self.time_index
+                        .maybe_append(meta.max_timestamp, meta.last_offset())
+                });
+            if let Err(e) = idx_res {
+                let _ = self.file.set_len(position);
+                self.cursor_at_end = false;
+                let _ = self.offset_index.truncate_after_offset(prev_next_offset);
+                let _ = self.time_index.truncate_after_offset(prev_next_offset);
+                self.bytes_since_last_index = prev_bytes_since_index;
+                return Err(e);
+            }
             self.bytes_since_last_index = 0;
         }
 
@@ -693,6 +905,12 @@ impl Segment {
         }
         self.invalidate_checkpoint();
         let start_pos = self.size_bytes;
+        let prev_next_offset = self.next_offset;
+        let prev_max_ts = self.max_timestamp;
+        let prev_max_ts_off = self.max_timestamp_offset;
+        let prev_bytes_since_index = self.bytes_since_last_index;
+        let prev_spans_len = self.batch_spans.as_ref().map(Vec::len);
+
         if !self.cursor_at_end {
             (&*self.file).seek(SeekFrom::Start(start_pos))?;
         }
@@ -704,7 +922,10 @@ impl Segment {
             for i in 0..chunk {
                 slices[i] = IoSlice::new(frames[idx + i].0);
             }
-            write_all_vectored(&self.file, &mut slices[..chunk])?;
+            if let Err(e) = write_all_vectored(&self.file, &mut slices[..chunk]) {
+                let _ = self.file.set_len(start_pos);
+                return Err(e.into());
+            }
             idx += chunk;
         }
         self.cursor_at_end = true;
@@ -715,9 +936,28 @@ impl Segment {
         for &(frame, meta) in frames {
             let position = self.size_bytes;
             if position == 0 || self.bytes_since_last_index >= self.index_interval_bytes {
-                self.offset_index.append(meta.base_offset, position)?;
-                self.time_index
-                    .maybe_append(meta.max_timestamp, meta.last_offset())?;
+                let idx_res = self
+                    .offset_index
+                    .append(meta.base_offset, position)
+                    .and_then(|()| {
+                        self.time_index
+                            .maybe_append(meta.max_timestamp, meta.last_offset())
+                    });
+                if let Err(e) = idx_res {
+                    let _ = self.file.set_len(start_pos);
+                    self.cursor_at_end = false;
+                    self.size_bytes = start_pos;
+                    self.next_offset = prev_next_offset;
+                    self.max_timestamp = prev_max_ts;
+                    self.max_timestamp_offset = prev_max_ts_off;
+                    self.bytes_since_last_index = prev_bytes_since_index;
+                    if let (Some(spans), Some(old_len)) = (&mut self.batch_spans, prev_spans_len) {
+                        spans.truncate(old_len);
+                    }
+                    let _ = self.offset_index.truncate_after_offset(prev_next_offset);
+                    let _ = self.time_index.truncate_after_offset(prev_next_offset);
+                    return Err(e);
+                }
                 self.bytes_since_last_index = 0;
             }
             if let Some(spans) = &mut self.batch_spans {
@@ -844,7 +1084,14 @@ impl Segment {
                     "negative last_offset_delta {last_offset_delta}"
                 )));
             }
-            let batch_last = batch_base_offset + last_offset_delta as i64;
+            let batch_last = batch_base_offset
+                .checked_add(last_offset_delta as i64)
+                .ok_or_else(|| {
+                    StorageError::CorruptMessage(format!("offset overflow at pos {pos}"))
+                })?;
+            let batch_next = batch_last.checked_add(1).ok_or_else(|| {
+                StorageError::CorruptMessage(format!("offset overflow at pos {pos}"))
+            })?;
             let batch_pos = pos;
             pos += total_len as u64;
 
@@ -869,7 +1116,7 @@ impl Segment {
                 slice_start = Some(batch_pos);
             }
             slice_len += total_len;
-            next_offset = batch_last + 1;
+            next_offset = batch_next;
             if slice_len >= max_bytes {
                 break;
             }
@@ -979,10 +1226,25 @@ impl Segment {
         target_ts: i64,
         max_offset: i64,
     ) -> Result<Option<(i64, i64, i32)>> {
-        if self.size_bytes == 0 || (self.max_timestamp >= 0 && self.max_timestamp < target_ts) {
+        self.find_offset_by_timestamp_in_range(self.base_offset, target_ts, max_offset)
+    }
+
+    pub(crate) fn find_offset_by_timestamp_in_range(
+        &self,
+        min_offset: i64,
+        target_ts: i64,
+        max_offset: i64,
+    ) -> Result<Option<(i64, i64, i32)>> {
+        if self.size_bytes == 0
+            || self.next_offset <= min_offset
+            || (self.max_timestamp >= 0 && self.max_timestamp < target_ts)
+        {
             return Ok(None);
         }
-        let floor_offset = self.time_index.lookup_floor_offset(target_ts);
+        let floor_offset = self
+            .time_index
+            .lookup_floor_offset(target_ts)
+            .max(min_offset);
         let start_pos = self.offset_index.lookup(floor_offset);
         let mut reader = File::open(&self.log_path)?;
         reader.seek(SeekFrom::Start(start_pos))?;
@@ -992,10 +1254,13 @@ impl Segment {
         while pos + BATCH_PREFIX_SIZE as u64 <= self.size_bytes {
             reader.read_exact(&mut prefix)?;
             let batch_len = i32::from_be_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]);
-            if batch_len < 0 {
+            if batch_len < (RECORD_BATCH_HEADER_SIZE - BATCH_PREFIX_SIZE) as i32 {
                 break;
             }
             let total_len = BATCH_PREFIX_SIZE + batch_len as usize;
+            if pos + total_len as u64 > self.size_bytes {
+                break;
+            }
             let mut frame = vec![0u8; total_len];
             frame[..BATCH_PREFIX_SIZE].copy_from_slice(&prefix);
             reader.read_exact(&mut frame[BATCH_PREFIX_SIZE..])?;
@@ -1005,9 +1270,12 @@ impl Segment {
             if meta.base_offset >= max_offset {
                 break;
             }
+            if meta.last_offset() < min_offset {
+                continue;
+            }
             if meta.max_timestamp >= target_ts {
                 return Ok(Some((
-                    meta.base_offset,
+                    meta.base_offset.max(min_offset),
                     meta.base_timestamp.max(meta.max_timestamp),
                     meta.partition_leader_epoch,
                 )));
@@ -1024,9 +1292,12 @@ impl Segment {
         self.invalidate_checkpoint();
         if target_offset <= self.base_offset {
             self.file.set_len(0)?;
+            self.file.sync_data()?;
             (&*self.file).seek(SeekFrom::Start(0))?;
             self.offset_index.clear()?;
+            self.offset_index.flush()?;
             self.time_index.clear()?;
+            self.time_index.flush()?;
             self.size_bytes = 0;
             self.next_offset = self.base_offset;
             self.max_timestamp = -1;
@@ -1069,9 +1340,12 @@ impl Segment {
         }
 
         self.file.set_len(keep_bytes)?;
+        self.file.sync_data()?;
         (&*self.file).seek(SeekFrom::End(0))?;
         self.offset_index.truncate_after_offset(new_next)?;
+        self.offset_index.flush()?;
         self.time_index.truncate_after_offset(new_next)?;
+        self.time_index.flush()?;
         self.size_bytes = keep_bytes;
         self.next_offset = new_next;
         self.max_timestamp = new_max_ts;
@@ -1096,10 +1370,12 @@ impl Segment {
     }
 
     pub fn delete_files(&self) -> Result<()> {
-        let _ = fs::remove_file(&self.log_path);
-        let _ = fs::remove_file(self.offset_index.path());
-        let _ = fs::remove_file(self.time_index.path());
+        // Remove sidecars before `.log` so a crash mid-deletion never leaves orphaned
+        // `.index`/`.timeindex`/`.recovery` files behind for a deleted segment stem.
         let _ = fs::remove_file(&self.recovery_path);
+        let _ = fs::remove_file(self.time_index.path());
+        let _ = fs::remove_file(self.offset_index.path());
+        let _ = fs::remove_file(&self.log_path);
         Ok(())
     }
 
