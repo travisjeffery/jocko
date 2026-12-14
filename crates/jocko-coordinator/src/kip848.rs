@@ -437,6 +437,48 @@ impl Kip848Coordinator {
         }
     }
 
+    /// Validate an `OffsetCommit` request against a KIP-848 consumer group's membership & epochs.
+    ///
+    /// Returns `Some(err)` if the member is unknown, fenced by static instance id, or carries a
+    /// stale/mismatched member epoch. Returns `None` if valid (or if the group is not KIP-848).
+    pub fn validate_offset_commit(
+        &self,
+        group_id: &str,
+        member_epoch: i32,
+        member_id: &str,
+        instance_id: Option<&str>,
+    ) -> Option<ResponseError> {
+        let map = self.groups.lock();
+        let group = map.get(group_id)?;
+
+        // Simple (unassigned) admin offset commit with member_epoch < 0 and empty member_id
+        // is allowed only when the group has no active members.
+        if member_epoch < 0 && member_id.is_empty() {
+            return if group.members.is_empty() {
+                None
+            } else {
+                Some(ResponseError::UnknownMemberId)
+            };
+        }
+
+        if let Some(inst) = instance_id
+            && let Some(active_mid) = group.static_members.get(inst)
+            && active_mid != member_id
+        {
+            return Some(ResponseError::FencedInstanceId);
+        }
+
+        let Some(member) = group.members.get(member_id) else {
+            return Some(ResponseError::UnknownMemberId);
+        };
+
+        if member_epoch != member.member_epoch && member_epoch != group.group_epoch {
+            return Some(ResponseError::StaleMemberEpoch);
+        }
+
+        None
+    }
+
     pub fn describe_group(&self, group_id: &str) -> Option<Kip848GroupDesc> {
         let map = self.groups.lock();
         let g = map.get(group_id)?;

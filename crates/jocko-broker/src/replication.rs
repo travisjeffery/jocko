@@ -247,6 +247,88 @@ pub async fn send_write_txn_markers(
     .await
 }
 
+enum OfleResolution {
+    Synced,
+    NeedNextEpoch(i32),
+    Retry,
+}
+
+fn apply_ofle_response(
+    broker_id: i32,
+    topic: &str,
+    partition: i32,
+    log: &jocko_storage::PartitionLog,
+    local_leo: i64,
+    follower_query_epoch: i32,
+    ofle_resp: OffsetForLeaderEpochResponse,
+) -> OfleResolution {
+    for t in ofle_resp.topics {
+        for p in t.partitions {
+            if p.error_code != 0 {
+                continue;
+            }
+            let (truncate_target, next_epoch) = if p.leader_epoch == -1 && p.end_offset == -1 {
+                (Some(log.log_start_offset()), None)
+            } else if p.leader_epoch < 0 || p.end_offset < 0 {
+                continue;
+            } else if p.leader_epoch == follower_query_epoch {
+                (Some(p.end_offset), None)
+            } else if p.leader_epoch < follower_query_epoch {
+                let (local_epoch, local_end) = log.offset_for_leader_epoch(p.leader_epoch);
+                if local_epoch == p.leader_epoch && local_end >= 0 {
+                    (Some(p.end_offset.min(local_end)), None)
+                } else if local_epoch < 0 {
+                    (Some(log.log_start_offset()), None)
+                } else {
+                    // Leader has an intermediate epoch absent on the follower
+                    // (local_epoch < p.leader_epoch). Truncate what is provably divergent,
+                    // then walk down to local_epoch in the next OffsetForLeaderEpoch round.
+                    let target = if local_end >= 0 {
+                        p.end_offset.min(local_end)
+                    } else {
+                        p.end_offset
+                    };
+                    (Some(target), Some(local_epoch))
+                }
+            } else {
+                // Defensive: leader responded with epoch > queried epoch.
+                continue;
+            };
+
+            if let Some(target) = truncate_target
+                && target < local_leo
+            {
+                tracing::info!(
+                    broker_id,
+                    %topic,
+                    partition,
+                    follower_query_epoch,
+                    resp_epoch = p.leader_epoch,
+                    from = local_leo,
+                    to = target,
+                    "truncating follower log to match leader epoch end offset"
+                );
+                if let Err(e) = log.truncate_to(target) {
+                    tracing::error!(
+                        broker_id,
+                        %topic,
+                        partition,
+                        from = local_leo,
+                        to = target,
+                        "follower log truncation failed; retrying OffsetForLeaderEpoch: {e}"
+                    );
+                    return OfleResolution::Retry;
+                }
+            }
+            return match next_epoch {
+                Some(ep) => OfleResolution::NeedNextEpoch(ep),
+                None => OfleResolution::Synced,
+            };
+        }
+    }
+    OfleResolution::Retry
+}
+
 /// Background follower replication loop for a single `(topic, partition)` replica.
 ///
 /// Uses standard Kafka `OffsetForLeaderEpoch` (truncation check on leader change) and
@@ -265,68 +347,11 @@ pub async fn run_follower_fetcher(
     let mut corr_id = 10i32;
     let mut conn: Option<InterBrokerStream> = None;
 
-    // Step 1: Truncation check via OffsetForLeaderEpoch before entering fetch loop.
-    if let Ok(log) = broker.open_or_get_log(&topic, partition) {
-        let local_leo = log.log_end_offset();
-        if local_leo > 0 && leader_epoch > 0 {
-            if conn.is_none()
-                && let Ok(stream) = connect_inter_broker(&broker, &leader_addr, &client_id).await
-            {
-                conn = Some(stream);
-            }
-            if let Some(stream) = conn.as_mut() {
-                let ofle_req = OffsetForLeaderEpochRequest::default()
-                    .with_replica_id(broker.config.broker_id.into())
-                    .with_topics(vec![
-                        OffsetForLeaderTopic::default()
-                            .with_topic(TopicName::from(StrBytes::from_string(topic.clone())))
-                            .with_partitions(vec![
-                                OffsetForLeaderPartition::default()
-                                    .with_partition(partition)
-                                    .with_current_leader_epoch(leader_epoch)
-                                    .with_leader_epoch(leader_epoch),
-                            ]),
-                    ]);
-                match send_kafka_rpc_on_stream::<_, _, OffsetForLeaderEpochResponse>(
-                    stream,
-                    ApiKey::OffsetForLeaderEpoch,
-                    3,
-                    corr_id,
-                    &client_id,
-                    &ofle_req,
-                )
-                .await
-                {
-                    Ok(ofle_resp) => {
-                        corr_id = corr_id.wrapping_add(1);
-                        for t in ofle_resp.topics {
-                            for p in t.partitions {
-                                if p.error_code == 0
-                                    && p.end_offset >= 0
-                                    && p.end_offset < local_leo
-                                {
-                                    tracing::info!(
-                                        broker_id = broker.config.broker_id,
-                                        %topic,
-                                        partition,
-                                        from = local_leo,
-                                        to = p.end_offset,
-                                        "truncating follower log to match leader epoch end offset"
-                                    );
-                                    let _ = log.truncate_to(p.end_offset);
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        conn = None;
-                    }
-                }
-            }
-        }
-    }
-
-    // Step 2: Continuous Kafka Fetch replication loop from partition leader.
+    // Step 1 + Step 2: Run iterative OffsetForLeaderEpoch truncation before entering
+    // steady-state Fetch, retrying on transient RPC/I/O failures and walking down multi-epoch
+    // divergences until follower and leader share an exact epoch boundary.
+    let mut epoch_synced = false;
+    let mut query_epoch: Option<i32> = None;
     let mut backoff_ms = 50u64;
     loop {
         if *stop_rx.borrow() {
@@ -364,6 +389,87 @@ pub async fn run_follower_fetcher(
                     }
                     backoff_ms = (backoff_ms * 2).min(1000);
                     continue;
+                }
+            }
+        }
+
+        if !epoch_synced {
+            let local_leo = log.log_end_offset();
+            let follower_query_epoch = match query_epoch {
+                Some(ep) => ep,
+                None => log.offset_for_leader_epoch(i32::MAX).0,
+            };
+            if local_leo == 0 || follower_query_epoch < 0 {
+                epoch_synced = true;
+            } else {
+                let ofle_req = OffsetForLeaderEpochRequest::default()
+                    .with_replica_id(broker.config.broker_id.into())
+                    .with_topics(vec![
+                        OffsetForLeaderTopic::default()
+                            .with_topic(TopicName::from(StrBytes::from_string(topic.clone())))
+                            .with_partitions(vec![
+                                OffsetForLeaderPartition::default()
+                                    .with_partition(partition)
+                                    .with_current_leader_epoch(leader_epoch)
+                                    .with_leader_epoch(follower_query_epoch),
+                            ]),
+                    ]);
+                let Some(stream) = conn.as_mut() else {
+                    continue;
+                };
+                let ofle_fut = send_kafka_rpc_on_stream::<_, _, OffsetForLeaderEpochResponse>(
+                    stream,
+                    ApiKey::OffsetForLeaderEpoch,
+                    3,
+                    corr_id,
+                    &client_id,
+                    &ofle_req,
+                );
+                let ofle_res = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    r = ofle_fut => r,
+                };
+                match ofle_res {
+                    Ok(ofle_resp) => {
+                        corr_id = corr_id.wrapping_add(1);
+                        match apply_ofle_response(
+                            broker.config.broker_id,
+                            &topic,
+                            partition,
+                            &log,
+                            local_leo,
+                            follower_query_epoch,
+                            ofle_resp,
+                        ) {
+                            OfleResolution::Synced => {
+                                backoff_ms = 50;
+                                query_epoch = None;
+                                epoch_synced = true;
+                            }
+                            OfleResolution::NeedNextEpoch(ep) => {
+                                backoff_ms = 50;
+                                query_epoch = Some(ep);
+                                continue;
+                            }
+                            OfleResolution::Retry => {
+                                tokio::select! {
+                                    _ = stop_rx.changed() => break,
+                                    _ = sleep(Duration::from_millis(backoff_ms)) => {}
+                                }
+                                backoff_ms = (backoff_ms * 2).min(1000);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        conn = None;
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            _ = sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(1000);
+                        continue;
+                    }
                 }
             }
         }

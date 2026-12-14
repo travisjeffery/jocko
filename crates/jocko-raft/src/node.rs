@@ -4,9 +4,10 @@ use crate::network::{
 use crate::state::{ClusterMetadata, MetadataCommand, MetadataResponse, RaftPeerNode, TypeConfig};
 use crate::storage::{FileLogStore, MetadataStateMachine};
 use anyhow::{Context, Result, anyhow};
+use openraft::Instant as _;
 use openraft::error::ClientWriteError;
 use openraft::rt::WatchReceiver;
-use openraft::{Config, Raft, SnapshotPolicy};
+use openraft::{Config, Raft, ReadPolicy, SnapshotPolicy};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -76,9 +77,9 @@ impl RaftController {
         let raft_cfg = Arc::new(
             Config {
                 cluster_name: "jocko".to_string(),
-                heartbeat_interval: 150,
-                election_timeout_min: 400,
-                election_timeout_max: 800,
+                heartbeat_interval: 100,
+                election_timeout_min: 300,
+                election_timeout_max: 500,
                 snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
                 max_in_snapshot_log_to_keep: 100,
                 ..Default::default()
@@ -98,7 +99,12 @@ impl RaftController {
         .context("initialize openraft node")?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        tokio::spawn(serve_raft_rpc(listener, raft.clone(), shutdown_rx));
+        tokio::spawn(serve_raft_rpc(
+            listener,
+            raft.clone(),
+            state_machine.clone(),
+            shutdown_rx,
+        ));
 
         let controller = Self {
             node_id: cfg.node_id,
@@ -208,35 +214,70 @@ impl RaftController {
     /// Apply a `MetadataCommand` through Raft consensus, automatically forwarding to the
     /// current leader if this node is a follower (KIP-590 controller forwarding).
     pub async fn apply(&self, cmd: MetadataCommand) -> Result<MetadataResponse> {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        self.apply_with_timeout(cmd, Duration::from_secs(15)).await
+    }
+
+    /// Apply a `MetadataCommand` through Raft consensus with an explicit deadline.
+    pub async fn apply_with_timeout(
+        &self,
+        cmd: MetadataCommand,
+        max_wait: Duration,
+    ) -> Result<MetadataResponse> {
+        let deadline = Instant::now() + max_wait;
         loop {
-            match self.raft.client_write(cmd.clone()).await {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow!("timed out applying metadata command"));
+            }
+            let write_res =
+                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone())).await {
+                    Ok(res) => res,
+                    Err(_) => return Err(anyhow!("timed out waiting for raft quorum commit")),
+                };
+            match write_res {
                 Ok(resp) => return Ok(resp.data),
                 Err(err) => {
                     if let Some(ClientWriteError::ForwardToLeader(fwd)) = err.api_error()
                         && let Some(leader_node) = &fwd.leader_node
                     {
-                        let prev_ver = self.state_machine.metadata_snapshot().version;
                         let mut rx = self.state_machine.subscribe();
-                        match send_rpc(
-                            &leader_node.raft_addr,
-                            &RaftRpcRequest::ForwardCommand(cmd.clone()),
+                        let fwd_rem = deadline.saturating_duration_since(Instant::now());
+                        let fwd_res = tokio::time::timeout(
+                            fwd_rem,
+                            send_rpc(
+                                &leader_node.raft_addr,
+                                &RaftRpcRequest::ForwardCommand(cmd.clone()),
+                            ),
                         )
-                        .await
-                        {
-                            Ok(RaftRpcResponse::ForwardOk(r)) => {
-                                // Wait briefly until local state machine observes the replicated commit.
-                                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                                    while *rx.borrow() <= prev_ver {
+                        .await;
+                        match fwd_res {
+                            Ok(Ok(RaftRpcResponse::ForwardOk { response, version })) => {
+                                // Wait until the local state machine applies at least `version`.
+                                // Fail closed on timeout so callers (e.g. BrokerHeartbeat lease
+                                // renewal) never treat stale local metadata as caught up.
+                                let wait_dur = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_secs(2));
+                                let synced = tokio::time::timeout(wait_dur, async {
+                                    while *rx.borrow() < version {
                                         if rx.changed().await.is_err() {
                                             break;
                                         }
                                     }
                                 })
-                                .await;
-                                return Ok(r);
+                                .await
+                                .is_ok()
+                                    && *rx.borrow() >= version;
+                                if !synced {
+                                    return Err(anyhow!(
+                                        "timed out waiting for local state machine to reach version {version}"
+                                    ));
+                                }
+                                return Ok(response);
                             }
-                            Ok(RaftRpcResponse::ForwardRedirect { .. }) | Err(_) => {
+                            Ok(Ok(RaftRpcResponse::ForwardRedirect { .. }))
+                            | Ok(Err(_))
+                            | Err(_) => {
                                 if Instant::now() >= deadline {
                                     return Err(anyhow!(
                                         "timed out forwarding metadata command to leader"
@@ -245,10 +286,10 @@ impl RaftController {
                                 sleep(Duration::from_millis(100)).await;
                                 continue;
                             }
-                            Ok(RaftRpcResponse::Error(e)) => {
+                            Ok(Ok(RaftRpcResponse::Error(e))) => {
                                 return Err(anyhow!("leader rejected metadata command: {e}"));
                             }
-                            Ok(other) => {
+                            Ok(Ok(other)) => {
                                 return Err(anyhow!("unexpected forward response: {other:?}"));
                             }
                         }
@@ -260,6 +301,33 @@ impl RaftController {
                     sleep(Duration::from_millis(100)).await;
                 }
             }
+        }
+    }
+
+    /// Apply a `MetadataCommand` strictly as the local Raft leader without ever forwarding
+    /// to another node. Used for coordinator and controller writes so a deposed leader can
+    /// never forward a stale pre-failover snapshot to a newer leader and clobber metadata.
+    pub async fn apply_as_leader(
+        &self,
+        cmd: MetadataCommand,
+        max_wait: Duration,
+    ) -> Result<MetadataResponse> {
+        if self.leader_id() != Some(self.node_id) {
+            return Err(anyhow!(
+                "not raft leader; refusing to forward leader-only metadata write"
+            ));
+        }
+        match tokio::time::timeout(max_wait, self.raft.client_write(cmd)).await {
+            Ok(Ok(resp)) => Ok(resp.data),
+            Ok(Err(err)) => {
+                if matches!(err.api_error(), Some(ClientWriteError::ForwardToLeader(_))) {
+                    return Err(anyhow!("not raft leader (ForwardToLeader)"));
+                }
+                Err(anyhow!("leader-local raft write failed: {err}"))
+            }
+            Err(_) => Err(anyhow!(
+                "timed out waiting for leader-local raft quorum commit"
+            )),
         }
     }
 
@@ -288,8 +356,40 @@ impl RaftController {
         self.bound_addr
     }
 
+    /// Returns true if this node is the current Raft leader AND holds a fresh quorum lease
+    /// (for multi-voter clusters, a quorum ack within `election_timeout_min`).
     pub fn is_leader(&self) -> bool {
-        self.leader_id() == Some(self.node_id)
+        self.has_quorum_lease()
+    }
+
+    /// Returns true if this node is the Raft leader and has a fresh quorum heartbeat lease
+    /// (strictly below `election_timeout_min` = 300ms for multi-voter clusters).
+    pub fn has_quorum_lease(&self) -> bool {
+        let m = self.raft.metrics().borrow_watched().clone();
+        if m.current_leader != Some(self.node_id) {
+            return false;
+        }
+        let voter_count = m.membership_config.membership().voter_ids().count();
+        if voter_count <= 1 {
+            return true;
+        }
+        m.last_quorum_acked
+            .is_some_and(|acked| acked.elapsed() <= Duration::from_millis(280))
+    }
+
+    /// Confirm linearizable leadership with a Raft quorum (`ReadIndex`) and ensure all
+    /// committed log entries up to the read index have been applied to the local state machine.
+    pub async fn ensure_linearizable(&self, max_wait: Duration) -> Result<()> {
+        match tokio::time::timeout(
+            max_wait,
+            self.raft.ensure_linearizable(ReadPolicy::ReadIndex),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(anyhow!("linearizable read check failed: {e}")),
+            Err(_) => Err(anyhow!("timed out waiting for linearizable quorum read")),
+        }
     }
 
     pub fn leader_id(&self) -> Option<u64> {
@@ -298,6 +398,23 @@ impl RaftController {
 
     pub fn current_term(&self) -> u64 {
         self.raft.metrics().borrow_watched().current_term
+    }
+
+    pub fn last_log_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0)
+    }
+
+    pub fn last_applied_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0)
     }
 
     pub fn quorum_info(&self) -> QuorumInfo {

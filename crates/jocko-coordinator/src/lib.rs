@@ -398,4 +398,211 @@ mod tests {
         assert_eq!(s2.error, None);
         assert_eq!(s2.assignment, Bytes::from_static(b"part0"));
     }
+
+    #[tokio::test]
+    async fn classic_sync_group_with_empty_assignments_marks_state_changed() {
+        let coord = GroupCoordinator::new(Duration::from_millis(10));
+        let j1 = coord
+            .join_group(JoinGroupRequestData {
+                group_id: "g-empty-sync".into(),
+                member_id: String::new(),
+                group_instance_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                protocol_type: "consumer".into(),
+                protocols: vec![("range".into(), Bytes::from_static(b"sub"))],
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 10_000,
+                require_known_member_id: false,
+            })
+            .await;
+        assert_eq!(j1.error, None);
+
+        let sync = coord
+            .sync_group(
+                "g-empty-sync",
+                j1.generation_id,
+                &j1.member_id,
+                None,
+                vec![],
+            )
+            .await;
+        assert_eq!(sync.error, None);
+        assert!(sync.state_changed);
+        assert_eq!(
+            coord.describe_group("g-empty-sync").unwrap().state,
+            GroupState::Stable
+        );
+
+        // Subsequent follower/duplicate sync on already-Stable group does not mark state_changed.
+        let dup = coord
+            .sync_group(
+                "g-empty-sync",
+                j1.generation_id,
+                &j1.member_id,
+                None,
+                vec![],
+            )
+            .await;
+        assert_eq!(dup.error, None);
+        assert!(!dup.state_changed);
+    }
+
+    #[test]
+    fn kip848_validate_offset_commit_fences_unknown_stale_and_static_members() {
+        let coord = Kip848Coordinator::default();
+        let tid = Uuid::new_v4();
+        let mut topics = HashMap::new();
+        topics.insert("events".to_string(), (tid, 2));
+
+        let m1 = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-oc".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m1.error, None);
+
+        // Valid member at current epoch succeeds.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", m1.member_epoch, &m1.member_id, Some("inst-1")),
+            None
+        );
+        // Unknown member is rejected.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", m1.member_epoch, "zombie-member", None),
+            Some(ResponseError::UnknownMemberId)
+        );
+        // Bogus/stale member epoch is rejected.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", 999, &m1.member_id, Some("inst-1")),
+            Some(ResponseError::StaleMemberEpoch)
+        );
+        // Wrong member for active static instance is fenced.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", m1.member_epoch, "other-member", Some("inst-1")),
+            Some(ResponseError::FencedInstanceId)
+        );
+    }
+
+    #[test]
+    fn transaction_coordinator_prepare_retry_fencing_and_monotonic_epoch() {
+        let tx = TransactionCoordinator::new();
+        let init = tx
+            .init_transactional_producer("txn-prepare", 30_000, -1, -1, || 10)
+            .unwrap();
+        assert_eq!(init.coordinator_epoch, 1);
+
+        tx.add_partitions_to_txn("txn-prepare", 10, 0, &[("orders".into(), 0)], false)
+            .unwrap();
+        let plan = tx
+            .begin_end_txn("txn-prepare", 10, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.coordinator_epoch, 1);
+
+        // Duplicate EndTxn and InitProducerId while in PrepareCommit must return retriable ConcurrentTransactions.
+        assert_eq!(
+            tx.begin_end_txn("txn-prepare", 10, 0, true).unwrap_err(),
+            ResponseError::ConcurrentTransactions
+        );
+        assert_eq!(
+            tx.init_transactional_producer("txn-prepare", 30_000, -1, -1, || 11)
+                .unwrap_err(),
+            ResponseError::ConcurrentTransactions
+        );
+
+        // Failover hydration advances coordinator_epoch monotonically and resumes PrepareCommit plan.
+        let snap = tx.snapshot_transaction("txn-prepare").unwrap();
+        let tx_failover = TransactionCoordinator::new();
+        let pending = tx_failover.replace_all_with_epoch(vec![snap], 4);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].coordinator_epoch, 4);
+        assert_eq!(tx_failover.current_coordinator_epoch(), 4);
+
+        // Completing allows subsequent InitProducerId, while mismatched producer_id is fenced.
+        tx_failover.complete_end_txn("txn-prepare", true);
+        assert_eq!(
+            tx_failover
+                .init_transactional_producer("txn-prepare", 30_000, 999, 0, || 12)
+                .unwrap_err(),
+            ResponseError::ProducerFenced
+        );
+    }
+
+    #[test]
+    fn init_producer_id_fenced_abort_stays_in_prepare_abort_until_complete() {
+        let tx = TransactionCoordinator::new();
+        let init = tx
+            .init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 200)
+            .unwrap();
+        assert_eq!(init.producer_id, 200);
+        assert_eq!(init.producer_epoch, 0);
+        assert!(init.fenced_abort_plan.is_none());
+
+        tx.add_partitions_to_txn("txn-fence-abort", 200, 0, &[("orders".into(), 0)], false)
+            .unwrap();
+
+        // Fencing InitProducerId on an Ongoing txn must enter PrepareAbort with partitions & epoch
+        // preserved so retries/failovers cannot lose ABORT markers.
+        let fenced = tx
+            .init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 201)
+            .unwrap();
+        let abort_plan = fenced
+            .fenced_abort_plan
+            .expect("ongoing txn must produce fenced abort plan");
+        assert!(!abort_plan.committed);
+        assert_eq!(abort_plan.producer_id, 200);
+        assert_eq!(abort_plan.producer_epoch, 0);
+        assert_eq!(abort_plan.partitions, vec![("orders".to_string(), 0)]);
+
+        let snap = tx.snapshot_transaction("txn-fence-abort").unwrap();
+        assert_eq!(snap.state, TxnState::PrepareAbort);
+        assert_eq!(snap.producer_epoch, 0);
+        assert!(snap.partitions.contains(&("orders".to_string(), 0)));
+
+        // Retrying InitProducerId before markers complete must return ConcurrentTransactions
+        // instead of transitioning to Empty and losing the pending ABORT markers.
+        assert_eq!(
+            tx.init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 202)
+                .unwrap_err(),
+            ResponseError::ConcurrentTransactions
+        );
+
+        // Once markers complete (CompleteAbort), the next InitProducerId bumps epoch to Empty.
+        tx.complete_end_txn("txn-fence-abort", false);
+        let bumped = tx
+            .init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 203)
+            .unwrap();
+        assert!(bumped.fenced_abort_plan.is_none());
+        assert_eq!(bumped.producer_id, 200);
+        assert_eq!(bumped.producer_epoch, 1);
+        assert_eq!(
+            tx.snapshot_transaction("txn-fence-abort").unwrap().state,
+            TxnState::Empty
+        );
+
+        // Expired transaction collection must refresh last_update_ms so collect_pending_end_txns
+        // does not immediately spawn a duplicate recovery task on the same tick.
+        let mut stale = tx.snapshot_transaction("txn-fence-abort").unwrap();
+        stale.state = TxnState::Ongoing;
+        stale.partitions.insert(("orders".to_string(), 0));
+        stale.txn_timeout_ms = 1_000;
+        stale.txn_start_timestamp_ms = 1;
+        stale.last_update_ms = 1;
+        tx.replace_all(vec![stale]);
+        let expired = tx.collect_expired_transactions();
+        assert_eq!(expired.len(), 1);
+        assert!(tx.collect_pending_end_txns().is_empty());
+    }
 }

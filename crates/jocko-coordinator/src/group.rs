@@ -101,6 +101,8 @@ pub struct SyncGroupOutcome {
     pub protocol_type: Option<String>,
     pub protocol_name: Option<String>,
     pub assignment: Bytes,
+    /// True when this `SyncGroup` call transitioned the group into `Stable` and must be persisted.
+    pub state_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +220,7 @@ impl ClassicGroup {
                     protocol_type: None,
                     protocol_name: None,
                     assignment: Bytes::new(),
+                    state_changed: false,
                 });
             }
             let max_rebalance_ms = self
@@ -580,6 +583,7 @@ impl GroupCoordinator {
                     protocol_type: Some(group.protocol_type.clone()),
                     protocol_name: Some(group.protocol_name.clone()),
                     assignment,
+                    state_changed: false,
                 };
             }
 
@@ -605,6 +609,7 @@ impl GroupCoordinator {
                         protocol_type: proto_type.clone(),
                         protocol_name: proto_name.clone(),
                         assignment: a,
+                        state_changed: false,
                     });
                 }
 
@@ -618,6 +623,7 @@ impl GroupCoordinator {
                     protocol_type: proto_type,
                     protocol_name: proto_name,
                     assignment: leader_assignment,
+                    state_changed: true,
                 };
             } else {
                 let (tx, rx) = oneshot::channel();
@@ -985,6 +991,7 @@ impl GroupCoordinator {
             protocol_type: None,
             protocol_name: None,
             assignment: Bytes::new(),
+            state_changed: false,
         }
     }
 }

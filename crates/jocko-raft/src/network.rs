@@ -42,7 +42,10 @@ pub enum RaftRpcResponse {
     AppendEntries(StreamAppendResult<TypeConfig>),
     Vote(VoteResponse<TypeConfig>),
     InstallSnapshot(SnapshotResponse<TypeConfig>),
-    ForwardOk(MetadataResponse),
+    ForwardOk {
+        response: MetadataResponse,
+        version: u64,
+    },
     ForwardRedirect {
         leader_id: Option<u64>,
         leader_raft_addr: Option<String>,
@@ -95,6 +98,7 @@ pub async fn send_rpc(addr: &str, req: &RaftRpcRequest) -> Result<RaftRpcRespons
 pub async fn serve_raft_rpc(
     listener: TcpListener,
     raft: Raft<TypeConfig, MetadataStateMachine>,
+    state_machine: MetadataStateMachine,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
@@ -110,8 +114,9 @@ pub async fn serve_raft_rpc(
                 };
                 let _ = stream.set_nodelay(true);
                 let raft = raft.clone();
+                let sm = state_machine.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(&mut stream, &raft).await;
+                    let _ = handle_connection(&mut stream, &raft, &sm).await;
                 });
             }
         }
@@ -121,6 +126,7 @@ pub async fn serve_raft_rpc(
 async fn handle_connection(
     stream: &mut TcpStream,
     raft: &Raft<TypeConfig, MetadataStateMachine>,
+    state_machine: &MetadataStateMachine,
 ) -> anyhow::Result<()> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
@@ -156,7 +162,10 @@ async fn handle_connection(
             }
         }
         RaftRpcRequest::ForwardCommand(cmd) => match raft.client_write(cmd).await {
-            Ok(res) => RaftRpcResponse::ForwardOk(res.data),
+            Ok(res) => RaftRpcResponse::ForwardOk {
+                response: res.data,
+                version: state_machine.metadata_snapshot().version,
+            },
             Err(e) => {
                 if let Some(ClientWriteError::ForwardToLeader(fwd)) = e.api_error() {
                     RaftRpcResponse::ForwardRedirect {
@@ -178,7 +187,19 @@ async fn handle_connection(
                     voters.insert(node_id);
                     match raft.change_membership(voters, false).await {
                         Ok(_) => RaftRpcResponse::JoinOk,
-                        Err(e) => RaftRpcResponse::Error(e.to_string()),
+                        Err(e) => {
+                            if let Some(ClientWriteError::ForwardToLeader(fwd)) = e.api_error() {
+                                RaftRpcResponse::ForwardRedirect {
+                                    leader_id: fwd.leader_id,
+                                    leader_raft_addr: fwd
+                                        .leader_node
+                                        .as_ref()
+                                        .map(|n| n.raft_addr.clone()),
+                                }
+                            } else {
+                                RaftRpcResponse::Error(e.to_string())
+                            }
+                        }
                     }
                 }
                 Err(e) => {

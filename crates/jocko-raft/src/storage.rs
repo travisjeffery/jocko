@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +27,22 @@ struct PersistedLogState {
     entries: BTreeMap<u64, EntryOf<TypeConfig>>,
 }
 
+/// Atomically write `bytes` to `path` via `<path>.tmp`, fsyncing both file and parent directory.
+fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Durable file-backed Raft log storage persisted under `<data_dir>/raft/log.json`.
 #[derive(Debug, Clone)]
 pub struct FileLogStore {
@@ -38,9 +54,18 @@ impl FileLogStore {
     pub fn open(raft_dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(raft_dir)?;
         let path = raft_dir.join("log.json");
+        let tmp = path.with_extension("json.tmp");
+        if tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+        }
         let state = if path.exists() {
             let data = fs::read(&path)?;
-            serde_json::from_slice(&data).unwrap_or_default()
+            serde_json::from_slice(&data).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt raft log store {}: {e}", path.display()),
+                )
+            })?
         } else {
             PersistedLogState::default()
         };
@@ -51,11 +76,8 @@ impl FileLogStore {
     }
 
     fn persist_locked(path: &Path, state: &PersistedLogState) -> io::Result<()> {
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(state).map_err(|e| io::Error::other(e.to_string()))?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        atomic_write_fsync(path, &bytes)
     }
 }
 
@@ -194,9 +216,18 @@ impl MetadataStateMachine {
     pub fn open(raft_dir: &Path) -> io::Result<(Self, watch::Receiver<u64>)> {
         fs::create_dir_all(raft_dir)?;
         let sm_path = raft_dir.join("state_machine.json");
+        let tmp_path = sm_path.with_extension("json.tmp");
+        if tmp_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        }
         let persisted = if sm_path.exists() {
             let bytes = fs::read(&sm_path)?;
-            serde_json::from_slice(&bytes).unwrap_or_default()
+            serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt raft state machine {}: {e}", sm_path.display()),
+                )
+            })?
         } else {
             PersistedStateMachine::default()
         };
@@ -247,11 +278,8 @@ impl MetadataStateMachine {
 
     fn persist_state(&self, state: &PersistedStateMachine) -> io::Result<()> {
         let path = self.raft_dir.join("state_machine.json");
-        let tmp = self.raft_dir.join("state_machine.json.tmp");
         let bytes = serde_json::to_vec(state).map_err(|e| io::Error::other(e.to_string()))?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        atomic_write_fsync(&path, &bytes)
     }
 }
 
