@@ -77,9 +77,9 @@ impl RaftController {
         let raft_cfg = Arc::new(
             Config {
                 cluster_name: "jocko".to_string(),
-                heartbeat_interval: 150,
-                election_timeout_min: 400,
-                election_timeout_max: 800,
+                heartbeat_interval: 100,
+                election_timeout_min: 300,
+                election_timeout_max: 500,
                 snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
                 max_in_snapshot_log_to_keep: 100,
                 ..Default::default()
@@ -327,7 +327,7 @@ impl RaftController {
     }
 
     /// Returns true if this node is the Raft leader and has a fresh quorum heartbeat lease
-    /// (bounded by `election_timeout_min` = 400ms for multi-voter clusters).
+    /// (strictly below `election_timeout_min` = 300ms for multi-voter clusters).
     pub fn has_quorum_lease(&self) -> bool {
         let m = self.raft.metrics().borrow_watched().clone();
         if m.current_leader != Some(self.node_id) {
@@ -338,7 +338,7 @@ impl RaftController {
             return true;
         }
         m.last_quorum_acked
-            .is_some_and(|acked| acked.elapsed() <= Duration::from_millis(400))
+            .is_some_and(|acked| acked.elapsed() <= Duration::from_millis(280))
     }
 
     /// Confirm linearizable leadership with a Raft quorum (`ReadIndex`) and ensure all
@@ -362,6 +362,23 @@ impl RaftController {
 
     pub fn current_term(&self) -> u64 {
         self.raft.metrics().borrow_watched().current_term
+    }
+
+    pub fn last_log_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0)
+    }
+
+    pub fn last_applied_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0)
     }
 
     pub fn quorum_info(&self) -> QuorumInfo {

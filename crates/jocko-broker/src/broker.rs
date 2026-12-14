@@ -75,12 +75,21 @@ pub struct BrokerState {
     fetchers: Mutex<HashMap<(String, i32), ActiveFetcher>>,
     /// Raft term for which this broker last hydrated coordinator state from `ClusterMetadata`.
     hydrated_coordinator_term: Mutex<u64>,
+    /// Minimum Raft log index that must be applied before caching `hydrated_coordinator_term`
+    /// again after a failed/timed-out coordinator Raft write (guards against late commit of an
+    /// earlier timed-out proposal in the same term).
+    rehydrate_until_log_index: AtomicU64,
     /// Serializes async ISR/reassignment metadata updates to avoid lost concurrent updates.
     partition_update_lock: tokio::sync::Mutex<()>,
     /// Epoch ms until which this broker's controller-confirmed heartbeat lease permits writes.
     lease_expires_at_ms: AtomicI64,
+    /// Wakes the heartbeat loop promptly when metadata updates arrive without an active lease.
+    lease_renew_notify: tokio::sync::Notify,
     /// True once more than one broker is registered in cluster metadata (enables lease fencing).
     multi_broker: AtomicBool,
+    /// Tracks `(leader_epoch, isr_len)` for partitions currently led locally so
+    /// `reconcile_local_replicas` distinguishes leader promotion from existing-leader ISR shrink.
+    local_leader_state: Mutex<HashMap<(String, i32), (i32, usize)>>,
     /// Epoch ms when this broker last observed itself becoming Raft leader (failover grace).
     raft_leader_since_ms: AtomicI64,
     /// Last Raft term observed by the background failover monitor.
@@ -103,7 +112,7 @@ impl Drop for TxnRecoveryGuard {
 impl BrokerState {
     fn broker_lease_window_ms(&self) -> i64 {
         let session_ms = self.config.broker_session_timeout_ms as i64;
-        let safety_margin = (session_ms / 4).clamp(150, 2_000);
+        let safety_margin = (session_ms / 8).clamp(100, 1_000);
         (session_ms - safety_margin).max(session_ms / 2).max(100)
     }
 
@@ -123,6 +132,30 @@ impl BrokerState {
         }
     }
 
+    /// Immediately revoke this broker's local write lease (e.g. after `MarkBrokerDown`)
+    /// and wake any in-flight `acks=-1` waiters so they fail closed immediately.
+    pub fn invalidate_broker_lease(&self) {
+        self.lease_expires_at_ms.store(0, Ordering::Release);
+        for entry in self.logs.iter() {
+            entry.value().notifier().notify_waiters();
+        }
+    }
+
+    /// Remaining duration before this broker's write lease expires (or `None` in single-broker mode).
+    pub fn broker_lease_remaining(&self) -> Option<Duration> {
+        if !self.multi_broker.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.raft.has_quorum_lease() {
+            return Some(Duration::from_millis(200));
+        }
+        let rem_ms = self
+            .lease_expires_at_ms
+            .load(Ordering::Acquire)
+            .saturating_sub(now_epoch_ms());
+        Some(Duration::from_millis(rem_ms.max(0) as u64))
+    }
+
     /// Returns true if this broker holds an active controller-backed heartbeat lease
     /// (always true in single-broker clusters or while holding an active Raft quorum lease).
     /// Prevents isolated partition leaders from accepting split-brain writes after the
@@ -133,6 +166,36 @@ impl BrokerState {
             return true;
         }
         now_epoch_ms() < self.lease_expires_at_ms.load(Ordering::Acquire)
+    }
+
+    /// Ensure this broker holds a valid controller-backed write lease before accepting a write.
+    ///
+    /// Fast path: single atomic load via `has_broker_lease()`.
+    /// Slow path (expired lease, e.g. across a Raft leader election): commit a fresh
+    /// `BrokerHeartbeat` through Raft quorum (syncing local metadata to the committed version).
+    /// An isolated broker cannot reach Raft quorum and fails closed.
+    pub async fn ensure_broker_lease(&self, max_wait: Duration) -> bool {
+        if self.has_broker_lease() {
+            return true;
+        }
+        let hb_ts = now_epoch_ms();
+        let wait = max_wait.min(Duration::from_millis(1_000));
+        if self
+            .raft
+            .apply_with_timeout(
+                MetadataCommand::BrokerHeartbeat {
+                    broker_id: self.config.broker_id,
+                    timestamp_ms: hb_ts,
+                },
+                wait,
+            )
+            .await
+            .is_ok()
+        {
+            self.refresh_broker_lease(hb_ts);
+            return self.has_broker_lease();
+        }
+        false
     }
     fn register_log(&self, topic: String, partition: i32, log: PartitionLog) -> PartitionLog {
         let mut lookup = self.log_lookup.write();
@@ -272,17 +335,31 @@ impl BrokerState {
                 };
 
                 if part.leader == my_id {
-                    // When promoted to a single-ISR leader, our own LEO is the minimum ISR LEO,
-                    // so advance any stale follower HW up to LEO so previously committed records
-                    // remain visible to consumers immediately.
+                    let prev_leader_state = self
+                        .local_leader_state
+                        .lock()
+                        .insert(key.clone(), (part.leader_epoch, part.isr.len()));
+                    let newly_promoted =
+                        !matches!(prev_leader_state, Some((ep, _)) if ep == part.leader_epoch);
+                    let isr_changed = matches!(prev_leader_state, Some((_, prev_len)) if prev_len != part.isr.len());
+
+                    // Advance HW to LEO on single-ISR ONLY when newly promoted to leader (making
+                    // previously committed records visible immediately) OR when min.insync.replicas <= 1.
+                    // Never advance HW on an existing leader whose ISR shrank below min.insync.replicas,
+                    // so under-replicated acks=-1 writes return NotEnoughReplicasAfterAppend.
                     if part.isr.len() == 1
                         && part.isr[0] == my_id
+                        && (newly_promoted || log_cfg.min_insync_replicas <= 1)
                         && let Some(ref log) = local_log
                     {
                         let leo = log.log_end_offset();
                         if log.high_watermark() < leo {
                             log.set_high_watermark(leo);
                         }
+                    } else if isr_changed && let Some(ref log) = local_log {
+                        // Wake in-flight acks=-1 producers immediately when ISR shrinks on a
+                        // remote controller so they fail fast with NotEnoughReplicasAfterAppend.
+                        log.notifier().notify_waiters();
                     }
                     // Seed grace-period progress entries for ISR followers so check_isr_shrink
                     // waits `replica_lag_time_max_ms` after leadership election/restart.
@@ -298,6 +375,7 @@ impl BrokerState {
                         }
                     }
                 } else {
+                    self.local_leader_state.lock().remove(&key);
                     // Wake any in-flight acks=-1 producers waiting on HW/ISR so they immediately
                     // observe leadership loss and return NOT_LEADER_OR_FOLLOWER.
                     if let Some(ref log) = local_log {
@@ -325,6 +403,7 @@ impl BrokerState {
                 let _ = log.delete();
             }
             self.replica_progress.remove(&key);
+            self.local_leader_state.lock().remove(&key);
         }
 
         // Reconcile follower replication fetcher tasks.
@@ -726,6 +805,38 @@ impl BrokerState {
         }
     }
 
+    /// Append a transaction COMMIT/ABORT marker to a local partition log while fencing
+    /// stale coordinator epochs consistently across local and remote marker paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_txn_marker_fenced(
+        &self,
+        log: &PartitionLog,
+        leader_epoch: i32,
+        producer_id: i64,
+        producer_epoch: i16,
+        committed: bool,
+        coordinator_epoch: i32,
+        is_single_isr: bool,
+    ) -> std::result::Result<i64, ResponseError> {
+        let stale_coordinator = log
+            .describe_producers()
+            .into_iter()
+            .find(|p| p.producer_id == producer_id)
+            .is_some_and(|p| p.coordinator_epoch >= 0 && coordinator_epoch < p.coordinator_epoch);
+        if stale_coordinator {
+            return Err(ResponseError::TransactionCoordinatorFenced);
+        }
+        log.append_control_batch(
+            leader_epoch,
+            producer_id,
+            producer_epoch,
+            committed,
+            coordinator_epoch,
+            is_single_isr,
+        )
+        .map_err(|e| e.to_kafka_error())
+    }
+
     /// Execute an `EndTxnPlan` by writing COMMIT/ABORT control markers to every participating
     /// partition (locally or via inter-broker `WriteTxnMarkers` with leader-failover retries)
     /// and committing staged offsets.
@@ -787,19 +898,24 @@ impl BrokerState {
                             .and_then(|t| t.partitions.get(&pid))
                             .map(|p| (p.leader_epoch, p.isr.len() <= 1))
                             .unwrap_or((0, true));
-                        if let Ok(log) = self.open_or_get_log(&topic, pid)
-                            && log
-                                .append_control_batch(
-                                    leader_epoch,
-                                    plan.producer_id,
-                                    plan.producer_epoch,
-                                    plan.committed,
-                                    plan.coordinator_epoch,
-                                    is_single_isr,
-                                )
-                                .is_ok()
-                        {
-                            remaining.remove(&(topic, pid));
+                        if let Ok(log) = self.open_or_get_log(&topic, pid) {
+                            match self.append_txn_marker_fenced(
+                                &log,
+                                leader_epoch,
+                                plan.producer_id,
+                                plan.producer_epoch,
+                                plan.committed,
+                                plan.coordinator_epoch,
+                                is_single_isr,
+                            ) {
+                                Ok(_) => {
+                                    remaining.remove(&(topic, pid));
+                                }
+                                Err(ResponseError::TransactionCoordinatorFenced) => {
+                                    return Err(ResponseError::NotCoordinator);
+                                }
+                                Err(_) => {}
+                            }
                         }
                     }
                 } else if let Some(broker) = meta.brokers.get(&leader_id) {
@@ -831,6 +947,10 @@ impl BrokerState {
                                 for pr in tr.partitions {
                                     if pr.error_code == 0 {
                                         remaining.remove(&(tname.to_string(), pr.partition_index));
+                                    } else if pr.error_code
+                                        == ResponseError::TransactionCoordinatorFenced.code()
+                                    {
+                                        return Err(ResponseError::NotCoordinator);
                                     }
                                 }
                             }
@@ -971,6 +1091,11 @@ impl BrokerState {
         Ok(())
     }
 
+    #[inline]
+    pub fn is_coordinator_hydrated(&self) -> bool {
+        *self.hydrated_coordinator_term.lock() != 0
+    }
+
     /// Hydrate classic groups, KIP-848 groups, and transaction state from Raft metadata
     /// whenever this broker starts up or takes over leadership in a new Raft term, using a
     /// linearizable read barrier before reading `ClusterMetadata`.
@@ -1004,7 +1129,11 @@ impl BrokerState {
             }
             let meta = self.raft.metadata();
             let pending = self.hydrate_coordinators_from_metadata(&meta, term as i32);
-            *synced = term;
+            let dirty_until = self.rehydrate_until_log_index.load(Ordering::Acquire);
+            if dirty_until == 0 || self.raft.last_applied_index() >= dirty_until {
+                self.rehydrate_until_log_index.store(0, Ordering::Release);
+                *synced = term;
+            }
             pending
         };
         for plan in pending_txns {
@@ -1113,13 +1242,40 @@ impl BrokerState {
         self.txns.replace_all_with_epoch(txn_metas, term_epoch)
     }
 
-    fn map_coordinator_persist_err(&self) -> ResponseError {
+    pub(crate) fn map_coordinator_persist_err(&self) -> ResponseError {
         *self.hydrated_coordinator_term.lock() = 0;
+        self.rehydrate_until_log_index
+            .fetch_max(self.raft.last_log_index(), Ordering::AcqRel);
         if self.raft.has_quorum_lease() {
             ResponseError::CoordinatorNotAvailable
         } else {
             ResponseError::NotCoordinator
         }
+    }
+
+    pub async fn delete_group_in_raft(
+        &self,
+        group_id: &str,
+    ) -> std::result::Result<(), ResponseError> {
+        let timeout = Duration::from_secs(5);
+        let cmds = [
+            MetadataCommand::DeleteClassicGroup {
+                group_id: group_id.to_string(),
+            },
+            MetadataCommand::DeleteKip848Group {
+                group_id: group_id.to_string(),
+            },
+            MetadataCommand::DeleteGroupOffsets {
+                group_id: group_id.to_string(),
+                partitions: None,
+            },
+        ];
+        for cmd in cmds {
+            if self.raft.apply_with_timeout(cmd, timeout).await.is_err() {
+                return Err(self.map_coordinator_persist_err());
+            }
+        }
+        Ok(())
     }
 
     pub async fn persist_classic_group(
@@ -1413,9 +1569,12 @@ impl Broker {
             replica_progress: DashMap::new(),
             fetchers: Mutex::new(HashMap::new()),
             hydrated_coordinator_term: Mutex::new(0),
+            rehydrate_until_log_index: AtomicU64::new(0),
             partition_update_lock: tokio::sync::Mutex::new(()),
             lease_expires_at_ms: AtomicI64::new(0),
+            lease_renew_notify: tokio::sync::Notify::new(),
             multi_broker: AtomicBool::new(false),
+            local_leader_state: Mutex::new(HashMap::new()),
             raft_leader_since_ms: AtomicI64::new(0),
             raft_leader_observed_term: AtomicU64::new(0),
             in_flight_txn_recoveries: Mutex::new(HashSet::new()),
@@ -1439,6 +1598,26 @@ impl Broker {
             .await
             .context("register broker in raft metadata")?;
         state.refresh_broker_lease(reg_ts);
+        // If initial cluster join/registration consumed a meaningful fraction of the lease
+        // window, commit a fresh BrokerHeartbeat before opening client traffic so the broker
+        // starts with a full controller-backed write lease.
+        if now_epoch_ms().saturating_sub(reg_ts) > state.broker_lease_window_ms() / 4 {
+            let hb_ts = now_epoch_ms();
+            if state
+                .raft
+                .apply_with_timeout(
+                    MetadataCommand::BrokerHeartbeat {
+                        broker_id: config.broker_id,
+                        timestamp_ms: hb_ts,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+                .is_ok()
+            {
+                state.refresh_broker_lease(hb_ts);
+            }
+        }
 
         let _ = state.ensure_coordinator_hydrated().await;
         state.reconcile_local_replicas();
@@ -1500,15 +1679,27 @@ impl Broker {
                             if res.is_err() { break; }
                             if !st.raft.is_leader() {
                                 *st.hydrated_coordinator_term.lock() = 0;
+                                st.rehydrate_until_log_index.store(0, Ordering::Release);
                             }
-                            // Applying a freshly committed Raft metadata entry proves live quorum
-                            // connectivity; extend the local write lease while marked alive.
+                            // Bound the local write lease strictly by this broker's own
+                            // controller-committed `last_heartbeat_ms` (never wall clock on
+                            // unrelated Raft entries), and revoke immediately if marked down.
                             let my_id = st.config.broker_id;
-                            if st
-                                .raft
-                                .with_metadata(|m| m.brokers.get(&my_id).is_some_and(|b| b.alive))
-                            {
-                                st.refresh_broker_lease(now_epoch_ms());
+                            match st.raft.with_metadata(|m| {
+                                m.brokers
+                                    .get(&my_id)
+                                    .map(|b| (b.alive, b.last_heartbeat_ms))
+                            }) {
+                                Some((true, hb_ts)) => {
+                                    st.refresh_broker_lease(hb_ts);
+                                    if !st.has_broker_lease() {
+                                        st.lease_renew_notify.notify_one();
+                                    }
+                                }
+                                Some((false, _)) => {
+                                    st.invalidate_broker_lease();
+                                }
+                                None => {}
                             }
                             st.reconcile_local_replicas();
                         }
@@ -1523,22 +1714,34 @@ impl Broker {
             let mut sd = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut tick = 0u64;
-                let hb_interval =
-                    Duration::from_millis(st.config.broker_heartbeat_interval_ms.max(200));
+                let max_hb_for_lease = (st.broker_lease_window_ms() / 4).max(100) as u64;
+                let hb_interval = Duration::from_millis(
+                    st.config
+                        .broker_heartbeat_interval_ms
+                        .min(max_hb_for_lease)
+                        .max(100),
+                );
                 let ret_ticks = (st.config.log_retention_check_interval_ms
-                    / st.config.broker_heartbeat_interval_ms.max(200))
-                .max(1);
+                    / hb_interval.as_millis() as u64)
+                    .max(1);
 
+                let mut next_wait = if st.has_broker_lease() {
+                    hb_interval
+                } else {
+                    Duration::ZERO
+                };
                 loop {
                     tokio::select! {
                         _ = sd.changed() => if *sd.borrow() { break; },
-                        _ = sleep(hb_interval) => {}
+                        _ = st.lease_renew_notify.notified() => {}
+                        _ = sleep(next_wait) => {}
                     }
                     tick += 1;
                     let now = now_epoch_ms();
 
                     // 1. Send broker liveness heartbeat to Raft metadata with bounded timeout
                     // so a network partition cannot stall the maintenance loop for 15s.
+                    let hb_started = tokio::time::Instant::now();
                     let hb_timeout = Duration::from_millis(
                         (st.config.broker_session_timeout_ms / 2).clamp(400, 2_000),
                     );
@@ -1555,6 +1758,11 @@ impl Broker {
                         .is_ok()
                     {
                         st.refresh_broker_lease(now);
+                        next_wait = hb_interval
+                            .saturating_sub(hb_started.elapsed())
+                            .max(Duration::from_millis(50));
+                    } else {
+                        next_wait = hb_interval.min(Duration::from_millis(50));
                     }
 
                     // 2. Expire classic & KIP-848 consumer group sessions and expired/pending
@@ -1821,9 +2029,13 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
         }
     }
 
-    if dead_brokers.is_empty() {
-        return;
-    }
+    let my_id = st.config.broker_id;
+    let is_broker_alive = |id: i32| -> bool {
+        if id == my_id {
+            return true;
+        }
+        !dead_brokers.contains(&id) && meta.brokers.get(&id).is_some_and(|b| b.alive)
+    };
 
     for (topic_name, topic) in &meta.topics {
         let unclean = st
@@ -1838,74 +2050,120 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                 .replicas
                 .iter()
                 .copied()
-                .filter(|id| dead_brokers.contains(id))
+                .filter(|&id| !is_broker_alive(id))
                 .collect();
-            let new_isr: Vec<i32> = part
+            let live_isr: Vec<i32> = part
                 .isr
                 .iter()
                 .copied()
-                .filter(|id| !dead_brokers.contains(id))
+                .filter(|&id| is_broker_alive(id))
                 .collect();
 
-            if dead_brokers.contains(&part.leader) {
-                let new_leader = new_isr.first().copied().or_else(|| {
+            if part.leader < 0 || !is_broker_alive(part.leader) {
+                let new_leader = live_isr.first().copied().or_else(|| {
                     if unclean {
                         part.replicas
                             .iter()
                             .copied()
-                            .find(|id| !dead_brokers.contains(id))
+                            .find(|&id| is_broker_alive(id))
                     } else {
                         None
                     }
                 });
 
-                let (chosen_leader, effective_isr) = match new_leader {
-                    Some(l) => {
-                        let isr = if new_isr.is_empty() { vec![l] } else { new_isr };
-                        (l, isr)
+                match new_leader {
+                    Some(chosen_leader) => {
+                        let effective_isr = if live_isr.is_empty() {
+                            vec![chosen_leader]
+                        } else {
+                            live_isr
+                        };
+                        tracing::warn!(
+                            topic = %topic_name,
+                            partition = pid,
+                            old_leader = part.leader,
+                            new_leader = chosen_leader,
+                            new_epoch = part.leader_epoch + 1,
+                            "controller electing partition leader"
+                        );
+                        let _ = st
+                            .raft
+                            .apply_with_timeout(
+                                MetadataCommand::UpdatePartitionState {
+                                    topic: topic_name.clone(),
+                                    partition: pid,
+                                    leader: chosen_leader,
+                                    leader_epoch: part.leader_epoch + 1,
+                                    replicas: part.replicas.clone(),
+                                    isr: effective_isr,
+                                    offline_replicas: offline,
+                                    adding_replicas: part.adding_replicas.clone(),
+                                    removing_replicas: part.removing_replicas.clone(),
+                                },
+                                Duration::from_secs(3),
+                            )
+                            .await;
+                        if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
+                            log.notifier().notify_waiters();
+                        }
                     }
-                    None => (-1, Vec::new()),
-                };
-
-                tracing::warn!(
-                    topic = %topic_name,
-                    partition = pid,
-                    old_leader = part.leader,
-                    new_leader = chosen_leader,
-                    new_epoch = part.leader_epoch + 1,
-                    "controller updating partition leadership after broker failure"
-                );
-
-                let _ = st
-                    .raft
-                    .apply_with_timeout(
-                        MetadataCommand::UpdatePartitionState {
-                            topic: topic_name.clone(),
-                            partition: pid,
-                            leader: chosen_leader,
-                            leader_epoch: part.leader_epoch + 1,
-                            replicas: part.replicas.clone(),
-                            isr: effective_isr,
-                            offline_replicas: offline,
-                            adding_replicas: part.adding_replicas.clone(),
-                            removing_replicas: part.removing_replicas.clone(),
-                        },
-                        Duration::from_secs(3),
-                    )
-                    .await;
-                if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
-                    log.notifier().notify_waiters();
+                    None => {
+                        // Preserve last-known ISR when no eligible live replica remains so the
+                        // partition can cleanly elect a leader once one of those replicas returns.
+                        if part.leader != -1 || offline != part.offline_replicas {
+                            let next_epoch = if part.leader != -1 {
+                                part.leader_epoch + 1
+                            } else {
+                                part.leader_epoch
+                            };
+                            tracing::warn!(
+                                topic = %topic_name,
+                                partition = pid,
+                                old_leader = part.leader,
+                                preserved_isr = ?part.isr,
+                                offline = ?offline,
+                                "controller marking partition offline with preserved ISR"
+                            );
+                            let _ = st
+                                .raft
+                                .apply_with_timeout(
+                                    MetadataCommand::UpdatePartitionState {
+                                        topic: topic_name.clone(),
+                                        partition: pid,
+                                        leader: -1,
+                                        leader_epoch: next_epoch,
+                                        replicas: part.replicas.clone(),
+                                        isr: part.isr.clone(),
+                                        offline_replicas: offline,
+                                        adding_replicas: part.adding_replicas.clone(),
+                                        removing_replicas: part.removing_replicas.clone(),
+                                    },
+                                    Duration::from_secs(3),
+                                )
+                                .await;
+                            if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
+                                log.notifier().notify_waiters();
+                            }
+                        }
+                    }
                 }
-            } else if new_isr != part.isr || offline != part.offline_replicas {
-                // Dead broker is a follower (even on an idle partition): shrink ISR and record
-                // offline replicas while preserving current leader & epoch.
+            } else if (!live_isr.is_empty() && live_isr != part.isr)
+                || offline != part.offline_replicas
+            {
+                // Live leader with changed follower liveness (even on an idle partition):
+                // shrink dead followers out of ISR and keep offline_replicas accurate.
+                let effective_isr = if live_isr.is_empty() {
+                    part.isr.clone()
+                } else {
+                    live_isr
+                };
                 tracing::warn!(
                     topic = %topic_name,
                     partition = pid,
                     leader = part.leader,
-                    new_isr = ?new_isr,
+                    new_isr = ?effective_isr,
                     offline = ?offline,
-                    "controller shrinking ISR after follower broker failure"
+                    "controller updating partition ISR/offline replicas"
                 );
                 let _ = st
                     .raft
@@ -1916,7 +2174,7 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                             leader: part.leader,
                             leader_epoch: part.leader_epoch,
                             replicas: part.replicas.clone(),
-                            isr: new_isr,
+                            isr: effective_isr,
                             offline_replicas: offline,
                             adding_replicas: part.adding_replicas.clone(),
                             removing_replicas: part.removing_replicas.clone(),
@@ -2059,5 +2317,76 @@ mod tests {
         assert_eq!(fresh.log_end_offset(), 0);
 
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn broker_write_lease_bounded_by_heartbeat_timestamp_and_revoked_on_invalidate() {
+        let d1 = TempDir::new().unwrap();
+        let d2 = TempDir::new().unwrap();
+        let b1 = Broker::start(BrokerConfig {
+            broker_id: 1,
+            broker_addr: "127.0.0.1:0".into(),
+            raft_addr: "127.0.0.1:0".into(),
+            metrics_addr: None,
+            data_dir: d1.path().to_path_buf(),
+            bootstrap: true,
+            broker_session_timeout_ms: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let b2 = Broker::start(BrokerConfig {
+            broker_id: 2,
+            broker_addr: "127.0.0.1:0".into(),
+            raft_addr: "127.0.0.1:0".into(),
+            metrics_addr: None,
+            data_dir: d2.path().to_path_buf(),
+            bootstrap: false,
+            join_addrs: vec![b1.raft_addr().to_string()],
+            broker_session_timeout_ms: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let state = Arc::clone(&b2.state);
+        // Stop b2 so no background heartbeat task races while testing pure lease transitions.
+        b2.shutdown().await.unwrap();
+        b1.shutdown().await.unwrap();
+
+        assert!(state.multi_broker.load(Ordering::Acquire));
+        assert!(!state.raft.has_quorum_lease());
+        state.invalidate_broker_lease();
+        assert!(!state.has_broker_lease());
+
+        // Stale heartbeat timestamps must never extend the lease into the future.
+        let stale_ts = now_epoch_ms() - 60_000;
+        state.refresh_broker_lease(stale_ts);
+        assert!(
+            state.lease_expires_at_ms.load(Ordering::Acquire) < now_epoch_ms(),
+            "stale last_heartbeat_ms must never extend lease_expires_at_ms past now"
+        );
+        assert!(!state.has_broker_lease());
+
+        // A fresh heartbeat timestamp sets lease strictly below session_timeout_ms.
+        let now = now_epoch_ms();
+        state.refresh_broker_lease(now);
+        let exp = state.lease_expires_at_ms.load(Ordering::Acquire);
+        assert!(exp > now);
+        assert!(
+            exp < now + state.config.broker_session_timeout_ms as i64,
+            "lease must expire strictly before controller session timeout"
+        );
+        assert!(state.has_broker_lease());
+
+        // Re-applying the same or older heartbeat timestamp (e.g. from unrelated Raft metadata
+        // entries) must never push lease_expires_at_ms forward.
+        state.refresh_broker_lease(now);
+        state.refresh_broker_lease(now - 500);
+        assert_eq!(state.lease_expires_at_ms.load(Ordering::Acquire), exp);
+
+        // Revoking the lease (e.g. MarkBrokerDown) immediately clears it.
+        state.invalidate_broker_lease();
+        assert_eq!(state.lease_expires_at_ms.load(Ordering::Acquire), 0);
+        assert!(!state.has_broker_lease());
     }
 }

@@ -881,6 +881,7 @@ pub async fn handle_delete_groups(
             .with_results(results);
     }
     let mut results = Vec::with_capacity(req.groups_names.len());
+    let mut needs_rehydrate = false;
     for gid in req.groups_names {
         let gid_str = gid.as_str();
         if !broker.authorize(
@@ -897,47 +898,31 @@ pub async fn handle_delete_groups(
             );
             continue;
         }
-        let mut err = broker
-            .groups
-            .delete_group(gid_str)
-            .or_else(|| broker.kip848.delete_group(gid_str));
-        if err.is_none() {
-            let timeout = tokio::time::Duration::from_secs(5);
-            let r1 = broker
-                .raft
-                .apply_with_timeout(
-                    MetadataCommand::DeleteClassicGroup {
-                        group_id: gid_str.to_string(),
-                    },
-                    timeout,
-                )
-                .await;
-            let r2 = broker
-                .raft
-                .apply_with_timeout(
-                    MetadataCommand::DeleteKip848Group {
-                        group_id: gid_str.to_string(),
-                    },
-                    timeout,
-                )
-                .await;
-            let r3 = broker
-                .raft
-                .apply_with_timeout(
-                    MetadataCommand::DeleteGroupOffsets {
-                        group_id: gid_str.to_string(),
-                        partitions: None,
-                    },
-                    timeout,
-                )
-                .await;
-            if r1.is_err() || r2.is_err() || r3.is_err() {
-                err = Some(if broker.raft.has_quorum_lease() {
-                    ResponseError::CoordinatorNotAvailable
-                } else {
-                    ResponseError::NotCoordinator
-                });
+        if needs_rehydrate {
+            if let Err(err) = broker.check_is_coordinator().await {
+                results.push(
+                    DeletableGroupResult::default()
+                        .with_group_id(gid)
+                        .with_error_code(err.code()),
+                );
+                continue;
             }
+            needs_rehydrate = false;
+        }
+        let mut err =
+            if !broker.groups.is_group_empty(gid_str) || !broker.kip848.is_group_empty(gid_str) {
+                Some(ResponseError::NonEmptyGroup)
+            } else {
+                broker
+                    .groups
+                    .delete_group(gid_str)
+                    .or_else(|| broker.kip848.delete_group(gid_str))
+            };
+        if err.is_none()
+            && let Err(raft_err) = broker.delete_group_in_raft(gid_str).await
+        {
+            needs_rehydrate = true;
+            err = Some(raft_err);
         }
         results.push(
             DeletableGroupResult::default()

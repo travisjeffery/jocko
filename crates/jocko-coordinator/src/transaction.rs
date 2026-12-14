@@ -293,7 +293,13 @@ impl TransactionCoordinator {
                 existing.coordinator_epoch = coord_epoch;
             }
 
-            let fenced_abort_plan = if existing.state == TxnState::Ongoing {
+            if existing.state == TxnState::Ongoing && !existing.partitions.is_empty() {
+                // Keep partitions and producer_epoch intact in PrepareAbort until ABORT markers
+                // are durably written; retries and failovers cannot lose the pending abort.
+                existing.state = TxnState::PrepareAbort;
+                existing.groups.clear();
+                existing.staged_offsets.clear();
+                existing.last_update_ms = now;
                 let plan = EndTxnPlan {
                     transactional_id: existing.transactional_id.clone(),
                     producer_id: existing.producer_id,
@@ -303,13 +309,19 @@ impl TransactionCoordinator {
                     partitions: existing.partitions.iter().cloned().collect(),
                     staged_offsets: BTreeMap::new(),
                 };
+                return Ok(InitTxnResult {
+                    producer_id: existing.producer_id,
+                    producer_epoch: existing.producer_epoch,
+                    coordinator_epoch: existing.coordinator_epoch,
+                    fenced_abort_plan: Some(plan),
+                });
+            }
+
+            if existing.state == TxnState::Ongoing {
                 existing.partitions.clear();
                 existing.groups.clear();
                 existing.staged_offsets.clear();
-                Some(plan)
-            } else {
-                None
-            };
+            }
 
             if existing.producer_epoch == i16::MAX {
                 existing.producer_id = allocated_pid();
@@ -319,13 +331,14 @@ impl TransactionCoordinator {
             }
             existing.txn_timeout_ms = txn_timeout_ms;
             existing.state = TxnState::Empty;
+            existing.txn_start_timestamp_ms = -1;
             existing.last_update_ms = now;
 
             Ok(InitTxnResult {
                 producer_id: existing.producer_id,
                 producer_epoch: existing.producer_epoch,
                 coordinator_epoch: existing.coordinator_epoch,
-                fenced_abort_plan,
+                fenced_abort_plan: None,
             })
         } else {
             let pid = allocated_pid();
@@ -610,6 +623,7 @@ impl TransactionCoordinator {
                 && now.saturating_sub(txn.txn_start_timestamp_ms) > txn.txn_timeout_ms as i64
             {
                 txn.state = TxnState::PrepareAbort;
+                txn.last_update_ms = now;
                 expired.push(EndTxnPlan {
                     transactional_id: txn.transactional_id.clone(),
                     producer_id: txn.producer_id,

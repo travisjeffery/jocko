@@ -539,4 +539,70 @@ mod tests {
             ResponseError::ProducerFenced
         );
     }
+
+    #[test]
+    fn init_producer_id_fenced_abort_stays_in_prepare_abort_until_complete() {
+        let tx = TransactionCoordinator::new();
+        let init = tx
+            .init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 200)
+            .unwrap();
+        assert_eq!(init.producer_id, 200);
+        assert_eq!(init.producer_epoch, 0);
+        assert!(init.fenced_abort_plan.is_none());
+
+        tx.add_partitions_to_txn("txn-fence-abort", 200, 0, &[("orders".into(), 0)], false)
+            .unwrap();
+
+        // Fencing InitProducerId on an Ongoing txn must enter PrepareAbort with partitions & epoch
+        // preserved so retries/failovers cannot lose ABORT markers.
+        let fenced = tx
+            .init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 201)
+            .unwrap();
+        let abort_plan = fenced
+            .fenced_abort_plan
+            .expect("ongoing txn must produce fenced abort plan");
+        assert!(!abort_plan.committed);
+        assert_eq!(abort_plan.producer_id, 200);
+        assert_eq!(abort_plan.producer_epoch, 0);
+        assert_eq!(abort_plan.partitions, vec![("orders".to_string(), 0)]);
+
+        let snap = tx.snapshot_transaction("txn-fence-abort").unwrap();
+        assert_eq!(snap.state, TxnState::PrepareAbort);
+        assert_eq!(snap.producer_epoch, 0);
+        assert!(snap.partitions.contains(&("orders".to_string(), 0)));
+
+        // Retrying InitProducerId before markers complete must return ConcurrentTransactions
+        // instead of transitioning to Empty and losing the pending ABORT markers.
+        assert_eq!(
+            tx.init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 202)
+                .unwrap_err(),
+            ResponseError::ConcurrentTransactions
+        );
+
+        // Once markers complete (CompleteAbort), the next InitProducerId bumps epoch to Empty.
+        tx.complete_end_txn("txn-fence-abort", false);
+        let bumped = tx
+            .init_transactional_producer("txn-fence-abort", 30_000, -1, -1, || 203)
+            .unwrap();
+        assert!(bumped.fenced_abort_plan.is_none());
+        assert_eq!(bumped.producer_id, 200);
+        assert_eq!(bumped.producer_epoch, 1);
+        assert_eq!(
+            tx.snapshot_transaction("txn-fence-abort").unwrap().state,
+            TxnState::Empty
+        );
+
+        // Expired transaction collection must refresh last_update_ms so collect_pending_end_txns
+        // does not immediately spawn a duplicate recovery task on the same tick.
+        let mut stale = tx.snapshot_transaction("txn-fence-abort").unwrap();
+        stale.state = TxnState::Ongoing;
+        stale.partitions.insert(("orders".to_string(), 0));
+        stale.txn_timeout_ms = 1_000;
+        stale.txn_start_timestamp_ms = 1;
+        stale.last_update_ms = 1;
+        tx.replace_all(vec![stale]);
+        let expired = tx.collect_expired_transactions();
+        assert_eq!(expired.len(), 1);
+        assert!(tx.collect_pending_end_txns().is_empty());
+    }
 }

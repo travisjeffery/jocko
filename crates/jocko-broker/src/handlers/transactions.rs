@@ -88,15 +88,47 @@ pub async fn handle_init_producer_id(
             || fresh_pid,
         ) {
             Ok(res) => {
-                if let Some(abort_plan) = res.fenced_abort_plan
-                    && let Err(e) = broker.execute_end_txn_plan(abort_plan).await
-                {
-                    return InitProducerIdResponse::default()
-                        .with_throttle_time_ms(0)
-                        .with_error_code(e.code())
-                        .with_producer_id((-1).into())
-                        .with_producer_epoch(-1);
-                }
+                let final_res = if let Some(abort_plan) = res.fenced_abort_plan {
+                    // Durably persist PrepareAbort before writing markers so crashes,
+                    // failovers, or retries cannot lose the pending ABORT markers.
+                    if let Err(e) = broker.persist_transaction(tid).await {
+                        return InitProducerIdResponse::default()
+                            .with_throttle_time_ms(0)
+                            .with_error_code(e.code())
+                            .with_producer_id((-1).into())
+                            .with_producer_epoch(-1);
+                    }
+                    if let Err(e) = broker.execute_end_txn_plan(abort_plan).await {
+                        let code = match e {
+                            ResponseError::NotCoordinator => e.code(),
+                            _ => ResponseError::ConcurrentTransactions.code(),
+                        };
+                        return InitProducerIdResponse::default()
+                            .with_throttle_time_ms(0)
+                            .with_error_code(code)
+                            .with_producer_id((-1).into())
+                            .with_producer_epoch(-1);
+                    }
+                    // ABORT markers succeeded and state is now CompleteAbort; bump epoch to Empty.
+                    match broker.txns.init_transactional_producer(
+                        tid,
+                        req.transaction_timeout_ms,
+                        req.producer_id.0,
+                        req.producer_epoch,
+                        || fresh_pid,
+                    ) {
+                        Ok(bumped) => bumped,
+                        Err(e) => {
+                            return InitProducerIdResponse::default()
+                                .with_throttle_time_ms(0)
+                                .with_error_code(e.code())
+                                .with_producer_id((-1).into())
+                                .with_producer_epoch(-1);
+                        }
+                    }
+                } else {
+                    res
+                };
                 if let Err(e) = broker.persist_transaction(tid).await {
                     return InitProducerIdResponse::default()
                         .with_throttle_time_ms(0)
@@ -107,8 +139,8 @@ pub async fn handle_init_producer_id(
                 InitProducerIdResponse::default()
                     .with_throttle_time_ms(0)
                     .with_error_code(0)
-                    .with_producer_id(res.producer_id.into())
-                    .with_producer_epoch(res.producer_epoch)
+                    .with_producer_id(final_res.producer_id.into())
+                    .with_producer_epoch(final_res.producer_epoch)
             }
             Err(e) => InitProducerIdResponse::default()
                 .with_error_code(e.code())
@@ -466,31 +498,18 @@ pub fn handle_write_txn_markers(
                         ResponseError::NotLeaderOrFollower.code()
                     }
                     Some(pmeta) => match broker.open_or_get_log(tname, pid) {
-                        Ok(log) => {
-                            let stale_coordinator = log
-                                .describe_producers()
-                                .into_iter()
-                                .find(|p| p.producer_id == marker.producer_id.0)
-                                .is_some_and(|p| {
-                                    p.coordinator_epoch >= 0
-                                        && marker.coordinator_epoch < p.coordinator_epoch
-                                });
-                            if stale_coordinator {
-                                ResponseError::TransactionCoordinatorFenced.code()
-                            } else {
-                                match log.append_control_batch(
-                                    pmeta.leader_epoch,
-                                    marker.producer_id.0,
-                                    marker.producer_epoch,
-                                    marker.transaction_result,
-                                    marker.coordinator_epoch,
-                                    pmeta.isr.len() <= 1,
-                                ) {
-                                    Ok(_) => 0,
-                                    Err(e) => e.to_kafka_error().code(),
-                                }
-                            }
-                        }
+                        Ok(log) => match broker.append_txn_marker_fenced(
+                            &log,
+                            pmeta.leader_epoch,
+                            marker.producer_id.0,
+                            marker.producer_epoch,
+                            marker.transaction_result,
+                            marker.coordinator_epoch,
+                            pmeta.isr.len() <= 1,
+                        ) {
+                            Ok(_) => 0,
+                            Err(e) => e.code(),
+                        },
                         Err(_) => ResponseError::KafkaStorageError.code(),
                     },
                 };
