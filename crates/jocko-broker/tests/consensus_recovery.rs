@@ -1950,3 +1950,113 @@ async fn delete_groups_raft_failure_invalidates_coordinator_hydration() {
     b2_restarted.shutdown().await.unwrap();
     b1.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deposed_coordinator_cannot_forward_stale_group_or_txn_snapshots() {
+    let (_d1, _d2, _d3, b1, b2, b3) = start_three_brokers().await;
+
+    // 1. Create a classic group (gen 1) and a transactional producer (epoch 1) on active leader b1.
+    let jg: JoinGroupResponse = send_kafka_rpc(
+        &b1.kafka_addr().to_string(),
+        ApiKey::JoinGroup,
+        3,
+        1,
+        "test",
+        &JoinGroupRequest::default()
+            .with_group_id(GroupId::from(StrBytes::from_static_str("g-no-clobber")))
+            .with_session_timeout_ms(10_000)
+            .with_rebalance_timeout_ms(10_000)
+            .with_protocol_type(StrBytes::from_static_str("consumer"))
+            .with_protocols(vec![
+                JoinGroupRequestProtocol::default()
+                    .with_name(StrBytes::from_static_str("range"))
+                    .with_metadata(Bytes::from_static(b"m")),
+            ]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(jg.error_code, 0);
+    assert_eq!(jg.generation_id, 1);
+
+    let sg: SyncGroupResponse = send_kafka_rpc(
+        &b1.kafka_addr().to_string(),
+        ApiKey::SyncGroup,
+        4,
+        2,
+        "test",
+        &SyncGroupRequest::default()
+            .with_group_id(GroupId::from(StrBytes::from_static_str("g-no-clobber")))
+            .with_generation_id(1)
+            .with_member_id(jg.member_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sg.error_code, 0);
+
+    let init0: InitProducerIdResponse = send_kafka_rpc(
+        &b1.kafka_addr().to_string(),
+        ApiKey::InitProducerId,
+        4,
+        3,
+        "test",
+        &InitProducerIdRequest::default()
+            .with_transactional_id(Some(TransactionalId::from(StrBytes::from_static_str(
+                "tx-no-clobber",
+            ))))
+            .with_transaction_timeout_ms(30_000)
+            .with_producer_id((-1).into())
+            .with_producer_epoch(-1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init0.error_code, 0);
+
+    let init1: InitProducerIdResponse = send_kafka_rpc(
+        &b1.kafka_addr().to_string(),
+        ApiKey::InitProducerId,
+        4,
+        4,
+        "test",
+        &InitProducerIdRequest::default()
+            .with_transactional_id(Some(TransactionalId::from(StrBytes::from_static_str(
+                "tx-no-clobber",
+            ))))
+            .with_transaction_timeout_ms(30_000)
+            .with_producer_id((-1).into())
+            .with_producer_epoch(-1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init1.error_code, 0);
+    assert_eq!(init1.producer_epoch, 1);
+
+    // 2. Seed stale pre-failover in-memory snapshots on follower b2 (simulating a deposed
+    // coordinator resuming after an await) and verify persist_* / delete_group_in_raft
+    // fail with NotCoordinator without forwarding stale state to active leader b1.
+    let _ = b2
+        .state
+        .txns
+        .init_transactional_producer("tx-no-clobber", 30_000, -1, -1, || init0.producer_id.0);
+    assert_eq!(
+        b2.state.persist_classic_group("g-no-clobber").await,
+        Err(ResponseError::NotCoordinator)
+    );
+    assert_eq!(
+        b2.state.persist_transaction("tx-no-clobber").await,
+        Err(ResponseError::NotCoordinator)
+    );
+    assert_eq!(
+        b2.state.delete_group_in_raft("g-no-clobber").await,
+        Err(ResponseError::NotCoordinator)
+    );
+
+    // 3. Active leader b1 must still hold the untouched newer group and transaction metadata.
+    let meta = b1.state.metadata_snapshot();
+    assert_eq!(meta.classic_groups["g-no-clobber"].generation_id, 1);
+    assert_eq!(meta.classic_groups["g-no-clobber"].state, "Stable");
+    assert_eq!(meta.transactions["tx-no-clobber"].producer_epoch, 1);
+
+    b3.shutdown().await.unwrap();
+    b2.shutdown().await.unwrap();
+    b1.shutdown().await.unwrap();
+}

@@ -390,4 +390,178 @@ mod tests {
         assert_eq!(meta.topics["events"].partitions[&0].leader, 2);
         assert_eq!(meta.topics["events"].partitions[&0].leader_epoch, 3);
     }
+
+    #[tokio::test]
+    async fn apply_as_leader_rejects_follower_without_forwarding_and_state_guards_monotonicity() {
+        // 1. State-machine monotonicity guards for BrokerHeartbeat and UpsertTransaction.
+        let mut meta = ClusterMetadata::default();
+        meta.apply_command(MetadataCommand::RegisterBroker(BrokerRegistration {
+            broker_id: 2,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            rack: None,
+            raft_addr: "127.0.0.1:9093".into(),
+            epoch: 1,
+            alive: true,
+            last_heartbeat_ms: 5_000,
+        }));
+        // Delayed older BrokerHeartbeat must not regress last_heartbeat_ms.
+        meta.apply_command(MetadataCommand::BrokerHeartbeat {
+            broker_id: 2,
+            timestamp_ms: 4_000,
+        });
+        assert_eq!(meta.brokers[&2].last_heartbeat_ms, 5_000);
+        meta.apply_command(MetadataCommand::BrokerHeartbeat {
+            broker_id: 2,
+            timestamp_ms: 6_000,
+        });
+        assert_eq!(meta.brokers[&2].last_heartbeat_ms, 6_000);
+
+        // Stale coordinator_epoch UpsertTransaction must be rejected with StaleEpoch.
+        let newer = TransactionRecord {
+            transactional_id: "tx-mono".into(),
+            producer_id: 7,
+            producer_epoch: 2,
+            coordinator_epoch: 5,
+            txn_timeout_ms: 30_000,
+            state: "CompleteCommit".into(),
+            partitions: vec![],
+            groups: vec![],
+            staged_offsets: vec![],
+            txn_start_timestamp_ms: -1,
+            last_update_ms: 2_000,
+        };
+        assert_eq!(
+            meta.apply_command(MetadataCommand::UpsertTransaction(newer)),
+            MetadataResponse::Ok
+        );
+        let stale = TransactionRecord {
+            transactional_id: "tx-mono".into(),
+            producer_id: 7,
+            producer_epoch: 1,
+            coordinator_epoch: 4,
+            txn_timeout_ms: 30_000,
+            state: "PrepareCommit".into(),
+            partitions: vec![("t".into(), 0)],
+            groups: vec![],
+            staged_offsets: vec![],
+            txn_start_timestamp_ms: 1_000,
+            last_update_ms: 1_000,
+        };
+        assert_eq!(
+            meta.apply_command(MetadataCommand::UpsertTransaction(stale)),
+            MetadataResponse::StaleEpoch { current_epoch: 5 }
+        );
+        assert_eq!(meta.transactions["tx-mono"].state, "CompleteCommit");
+        assert_eq!(meta.transactions["tx-mono"].coordinator_epoch, 5);
+
+        // 2. Multi-node Raft: apply_as_leader on a follower MUST fail without forwarding.
+        let d1 = TempDir::new().unwrap();
+        let d2 = TempDir::new().unwrap();
+        let d3 = TempDir::new().unwrap();
+
+        let n1 = RaftController::start(
+            RaftControllerConfig {
+                node_id: 1,
+                bind_addr: "127.0.0.1:0".into(),
+                advertised_addr: None,
+                bootstrap: true,
+                initial_voters: BTreeMap::new(),
+                join_addrs: vec![],
+                cluster_id: Some("leader-only-test".into()),
+            },
+            d1.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(n1.wait_for_leader(Duration::from_secs(5)).await.unwrap(), 1);
+        let seed = n1.bound_addr().to_string();
+
+        let n2 = RaftController::start(
+            RaftControllerConfig {
+                node_id: 2,
+                bind_addr: "127.0.0.1:0".into(),
+                advertised_addr: None,
+                bootstrap: false,
+                initial_voters: BTreeMap::new(),
+                join_addrs: vec![seed.clone()],
+                cluster_id: None,
+            },
+            d2.path(),
+        )
+        .await
+        .unwrap();
+        let n3 = RaftController::start(
+            RaftControllerConfig {
+                node_id: 3,
+                bind_addr: "127.0.0.1:0".into(),
+                advertised_addr: None,
+                bootstrap: false,
+                initial_voters: BTreeMap::new(),
+                join_addrs: vec![seed],
+                cluster_id: None,
+            },
+            d3.path(),
+        )
+        .await
+        .unwrap();
+
+        let good_txn = TransactionRecord {
+            transactional_id: "tx-leader-only".into(),
+            producer_id: 42,
+            producer_epoch: 1,
+            coordinator_epoch: 2,
+            txn_timeout_ms: 30_000,
+            state: "CompleteCommit".into(),
+            partitions: vec![],
+            groups: vec![],
+            staged_offsets: vec![],
+            txn_start_timestamp_ms: -1,
+            last_update_ms: 100,
+        };
+        assert_eq!(
+            n1.apply_as_leader(
+                MetadataCommand::UpsertTransaction(good_txn),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+            MetadataResponse::Ok
+        );
+
+        // Follower n2 must reject apply_as_leader without forwarding stale state to leader n1.
+        let stale_txn = TransactionRecord {
+            transactional_id: "tx-leader-only".into(),
+            producer_id: 42,
+            producer_epoch: 0,
+            coordinator_epoch: 2,
+            txn_timeout_ms: 30_000,
+            state: "PrepareCommit".into(),
+            partitions: vec![("orders".into(), 0)],
+            groups: vec![],
+            staged_offsets: vec![],
+            txn_start_timestamp_ms: 50,
+            last_update_ms: 50,
+        };
+        assert!(
+            n2.apply_as_leader(
+                MetadataCommand::UpsertTransaction(stale_txn),
+                Duration::from_secs(2),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            n1.metadata().transactions["tx-leader-only"].state,
+            "CompleteCommit"
+        );
+        assert_eq!(
+            n1.metadata().transactions["tx-leader-only"].producer_epoch,
+            1
+        );
+
+        n3.shutdown().await.unwrap();
+        n2.shutdown().await.unwrap();
+        n1.shutdown().await.unwrap();
+    }
 }

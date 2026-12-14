@@ -407,16 +407,20 @@ pub async fn handle_offset_commit(
     if !to_commit.is_empty()
         && let Err(e) = broker
             .raft
-            .apply(MetadataCommand::CommitOffsets {
-                group_id: gid,
-                offsets: to_commit,
-            })
+            .apply_as_leader(
+                MetadataCommand::CommitOffsets {
+                    group_id: gid,
+                    offsets: to_commit,
+                },
+                tokio::time::Duration::from_secs(5),
+            )
             .await
     {
         tracing::error!("failed to replicate offset commit via raft: {e}");
+        let code = broker.map_coordinator_persist_err().code();
         for t in &mut topic_resps {
             for p in &mut t.partitions {
-                p.error_code = ResponseError::CoordinatorNotAvailable.code();
+                p.error_code = code;
             }
         }
     }
@@ -983,7 +987,7 @@ pub async fn handle_offset_delete(
     if !to_delete.is_empty()
         && broker
             .raft
-            .apply_with_timeout(
+            .apply_as_leader(
                 MetadataCommand::DeleteGroupOffsets {
                     group_id: gid.to_string(),
                     partitions: Some(to_delete),
@@ -993,11 +997,7 @@ pub async fn handle_offset_delete(
             .await
             .is_err()
     {
-        let code = if broker.raft.has_quorum_lease() {
-            ResponseError::CoordinatorNotAvailable.code()
-        } else {
-            ResponseError::NotCoordinator.code()
-        };
+        let code = broker.map_coordinator_persist_err().code();
         return OffsetDeleteResponse::default()
             .with_error_code(code)
             .with_throttle_time_ms(0);

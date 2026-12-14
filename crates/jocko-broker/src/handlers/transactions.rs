@@ -32,13 +32,27 @@ use kafka_protocol::protocol::StrBytes;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-async fn allocate_producer_id(broker: &Arc<BrokerState>) -> Result<i64, ResponseError> {
-    match broker
-        .raft
-        .apply(MetadataCommand::AllocateProducerIds { count: 1 })
-        .await
-    {
+async fn allocate_producer_id(
+    broker: &Arc<BrokerState>,
+    leader_only: bool,
+) -> Result<i64, ResponseError> {
+    let res = if leader_only {
+        broker
+            .raft
+            .apply_as_leader(
+                MetadataCommand::AllocateProducerIds { count: 1 },
+                tokio::time::Duration::from_secs(5),
+            )
+            .await
+    } else {
+        broker
+            .raft
+            .apply(MetadataCommand::AllocateProducerIds { count: 1 })
+            .await
+    };
+    match res {
         Ok(MetadataResponse::ProducerIdRange { start, .. }) => Ok(start),
+        _ if leader_only => Err(broker.map_coordinator_persist_err()),
         _ => Err(ResponseError::CoordinatorNotAvailable),
     }
 }
@@ -70,7 +84,7 @@ pub async fn handle_init_producer_id(
         }
 
         // Pre-allocate a PID from Raft only if needed (cheap & guaranteed unique across cluster).
-        let fresh_pid = match allocate_producer_id(broker).await {
+        let fresh_pid = match allocate_producer_id(broker, true).await {
             Ok(id) => id,
             Err(e) => {
                 return InitProducerIdResponse::default()
@@ -149,7 +163,7 @@ pub async fn handle_init_producer_id(
         }
     } else {
         // Non-transactional idempotent producer: allocate unique durable producer ID.
-        match allocate_producer_id(broker).await {
+        match allocate_producer_id(broker, false).await {
             Ok(pid) => InitProducerIdResponse::default()
                 .with_throttle_time_ms(0)
                 .with_error_code(0)

@@ -1242,7 +1242,7 @@ pub async fn handle_produce_mut(
                 }
             };
 
-            let single_isr = pmeta.isr.len() <= 1;
+            let single_isr = broker.maximal_isr_len(&topic_name, pdata.index, &pmeta.isr) <= 1;
             let append_res = if rec_len == 0 {
                 log.append_client_batches_mut(&mut [], pmeta.leader_epoch, single_isr)
             } else {
@@ -1367,7 +1367,7 @@ async fn wait_for_acks_all(
         // Register waiter BEFORE inspecting leadership/ISR/HW to eliminate missed wakeups.
         notified.as_mut().enable();
 
-        let (still_leader, isr_len) = broker.raft.with_metadata(|m| {
+        let (still_leader, isr_len, max_isr_len) = broker.raft.with_metadata(|m| {
             m.topics
                 .get(topic_name)
                 .and_then(|t| t.partitions.get(&pid))
@@ -1375,9 +1375,10 @@ async fn wait_for_acks_all(
                     (
                         p.leader == my_id && p.leader_epoch == append_epoch,
                         p.isr.len() as i32,
+                        broker.maximal_isr_len(topic_name, pid, &p.isr) as i32,
                     )
                 })
-                .unwrap_or((false, 0))
+                .unwrap_or((false, 0, 0))
         });
         if !still_leader {
             return ResponseError::NotLeaderOrFollower.code();
@@ -1399,7 +1400,7 @@ async fn wait_for_acks_all(
         if log.high_watermark() >= target_leo {
             return 0;
         }
-        if isr_len <= 1 {
+        if max_isr_len <= 1 {
             log.set_high_watermark(target_leo);
             return 0;
         }
@@ -1541,7 +1542,9 @@ async fn handle_produce_single_mut(
                     .get_or_open(broker, topic_name, parsed.partition_index)
                 {
                     Ok(log) => {
-                        let single_isr = pmeta.isr.len() <= 1;
+                        let single_isr =
+                            broker.maximal_isr_len(topic_name, parsed.partition_index, &pmeta.isr)
+                                <= 1;
                         let append_res = if rec_len == 0 {
                             log.append_client_batches_mut(&mut [], pmeta.leader_epoch, single_isr)
                         } else {

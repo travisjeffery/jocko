@@ -72,6 +72,10 @@ pub struct BrokerState {
     pub tls_connector: Option<TlsConnector>,
     /// On partition leader: `(topic, partition) -> (follower_broker_id -> FollowerProgress)`.
     pub replica_progress: DashMap<(String, i32), HashMap<i32, FollowerProgress>>,
+    /// On partition leader: followers whose ISR expansion is in-flight to Raft (KIP-497
+    /// maximal ISR so `acks=-1` never completes on single-ISR before the joining follower
+    /// replicates newly appended records).
+    pending_isr_additions: DashMap<(String, i32), HashSet<i32>>,
     fetchers: Mutex<HashMap<(String, i32), ActiveFetcher>>,
     /// Raft term for which this broker last hydrated coordinator state from `ClusterMetadata`.
     hydrated_coordinator_term: Mutex<u64>,
@@ -168,18 +172,46 @@ impl BrokerState {
         now_epoch_ms() < self.lease_expires_at_ms.load(Ordering::Acquire)
     }
 
+    /// Refresh the local write lease only after confirming the local Raft state machine
+    /// applied this broker's committed heartbeat (`alive && last_heartbeat_ms >= hb_ts`).
+    /// Prevents asymmetric partitions (follower->leader open, leader->follower blocked)
+    /// from extending a write lease while local metadata still reflects stale leadership.
+    pub(crate) fn refresh_broker_lease_if_locally_applied(&self, hb_ts: i64) -> bool {
+        let my_id = self.config.broker_id;
+        let applied = self.raft.with_metadata(|m| {
+            m.brokers
+                .get(&my_id)
+                .filter(|b| b.alive && b.last_heartbeat_ms >= hb_ts)
+                .map(|b| b.last_heartbeat_ms)
+        });
+        if let Some(committed_ts) = applied {
+            self.refresh_broker_lease(committed_ts);
+            self.has_broker_lease()
+        } else {
+            false
+        }
+    }
+
     /// Ensure this broker holds a valid controller-backed write lease before accepting a write.
     ///
     /// Fast path: single atomic load via `has_broker_lease()`.
     /// Slow path (expired lease, e.g. across a Raft leader election): commit a fresh
-    /// `BrokerHeartbeat` through Raft quorum (syncing local metadata to the committed version).
-    /// An isolated broker cannot reach Raft quorum and fails closed.
+    /// `BrokerHeartbeat` through Raft quorum AND verify the local state machine applied it.
+    /// An isolated or asymmetrically partitioned broker fails closed.
     pub async fn ensure_broker_lease(&self, max_wait: Duration) -> bool {
         if self.has_broker_lease() {
             return true;
         }
-        let hb_ts = now_epoch_ms();
         let wait = max_wait.min(Duration::from_millis(1_000));
+        let deadline = tokio::time::Instant::now() + wait;
+        if self.raft.leader_id().is_none() {
+            let _ = self.raft.wait_for_leader(wait / 2).await;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let hb_ts = now_epoch_ms();
         if self
             .raft
             .apply_with_timeout(
@@ -187,16 +219,32 @@ impl BrokerState {
                     broker_id: self.config.broker_id,
                     timestamp_ms: hb_ts,
                 },
-                wait,
+                rem,
             )
             .await
             .is_ok()
         {
-            self.refresh_broker_lease(hb_ts);
-            return self.has_broker_lease();
+            return self.refresh_broker_lease_if_locally_applied(hb_ts);
         }
         false
     }
+    /// Effective maximal ISR size for `acks=-1` / HW advancement: committed ISR union any
+    /// in-flight ISR expansions on this partition leader (KIP-497).
+    pub fn maximal_isr_len(&self, topic: &str, partition: i32, committed_isr: &[i32]) -> usize {
+        let mut count = committed_isr.len();
+        if let Some(pending) = self
+            .pending_isr_additions
+            .get(&(topic.to_string(), partition))
+        {
+            for fid in pending.iter() {
+                if !committed_isr.contains(fid) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn register_log(&self, topic: String, partition: i32, log: PartitionLog) -> PartitionLog {
         let mut lookup = self.log_lookup.write();
         let key = (topic, partition);
@@ -335,6 +383,9 @@ impl BrokerState {
                 };
 
                 if part.leader == my_id {
+                    if let Some(mut pending) = self.pending_isr_additions.get_mut(&key) {
+                        pending.retain(|id| !part.isr.contains(id) && part.replicas.contains(id));
+                    }
                     let prev_leader_state = self
                         .local_leader_state
                         .lock()
@@ -344,11 +395,11 @@ impl BrokerState {
                     let isr_changed = matches!(prev_leader_state, Some((_, prev_len)) if prev_len != part.isr.len());
 
                     // Advance HW to LEO on single-ISR ONLY when newly promoted to leader (making
-                    // previously committed records visible immediately) OR when min.insync.replicas <= 1.
-                    // Never advance HW on an existing leader whose ISR shrank below min.insync.replicas,
-                    // so under-replicated acks=-1 writes return NotEnoughReplicasAfterAppend.
+                    // previously committed records visible immediately) OR when min.insync.replicas <= 1
+                    // and no ISR expansion is currently in-flight.
                     if part.isr.len() == 1
                         && part.isr[0] == my_id
+                        && self.maximal_isr_len(topic_name, pid, &part.isr) <= 1
                         && (newly_promoted || log_cfg.min_insync_replicas <= 1)
                         && let Some(ref log) = local_log
                     {
@@ -376,6 +427,7 @@ impl BrokerState {
                     }
                 } else {
                     self.local_leader_state.lock().remove(&key);
+                    self.pending_isr_additions.remove(&key);
                     // Wake any in-flight acks=-1 producers waiting on HW/ISR so they immediately
                     // observe leadership loss and return NOT_LEADER_OR_FOLLOWER.
                     if let Some(ref log) = local_log {
@@ -403,6 +455,7 @@ impl BrokerState {
                 let _ = log.delete();
             }
             self.replica_progress.remove(&key);
+            self.pending_isr_additions.remove(&key);
             self.local_leader_state.lock().remove(&key);
         }
 
@@ -486,23 +539,34 @@ impl BrokerState {
             }
         }
 
-        // Compute new HW = min(LEO of all replicas currently in ISR), only once every other
-        // ISR replica has reported its LEO since this broker became leader.
-        let part_meta = self.raft.with_metadata(|m| {
-            m.topics
+        let (part_meta, follower_alive) = self.raft.with_metadata(|m| {
+            let p = m
+                .topics
                 .get(topic)
                 .and_then(|t| t.partitions.get(&partition))
-                .cloned()
+                .cloned();
+            let alive = m.brokers.get(&follower_id).is_some_and(|b| b.alive);
+            (p, alive)
         });
         let Some(part) = part_meta else { return };
         if part.leader != self.config.broker_id {
             return;
         }
 
+        // Compute new HW = min(LEO of all replicas in maximal ISR = committed ISR ∪ in-flight
+        // ISR additions), only once every other replica has reported its LEO since leadership.
+        let mut effective_isr: Vec<i32> = part.isr.clone();
+        if let Some(pending) = self.pending_isr_additions.get(&key) {
+            for &fid in pending.iter() {
+                if !effective_isr.contains(&fid) {
+                    effective_isr.push(fid);
+                }
+            }
+        }
         let mut all_isr_reported = true;
         let mut min_isr_leo = leader_leo;
         if let Some(progress_map) = self.replica_progress.get(&key) {
-            for &isr_id in &part.isr {
+            for &isr_id in &effective_isr {
                 if isr_id == self.config.broker_id {
                     continue;
                 }
@@ -516,7 +580,7 @@ impl BrokerState {
                     }
                 }
             }
-        } else if part.isr.len() > 1 {
+        } else if effective_isr.len() > 1 {
             all_isr_reported = false;
         }
 
@@ -529,10 +593,13 @@ impl BrokerState {
             0
         };
 
-        // Expand ISR if this follower caught up to current HW and wasn't in ISR.
-        let should_add_to_isr = part.replicas.contains(&follower_id)
+        // Expand ISR once this live follower has caught up to current HW and leader LEO
+        // (fenced/offline brokers must renew their BrokerHeartbeat before rejoining ISR).
+        let should_add_to_isr = follower_alive
+            && part.replicas.contains(&follower_id)
             && !part.isr.contains(&follower_id)
-            && fetch_offset >= current_hw;
+            && fetch_offset >= current_hw
+            && fetch_offset >= leader_leo;
 
         // Check if an ongoing two-phase reassignment can complete once this follower is in ISR.
         let has_reassignment =
@@ -551,6 +618,14 @@ impl BrokerState {
         };
 
         if should_add_to_isr || can_complete_reassignment {
+            if should_add_to_isr {
+                // Record synchronously BEFORE spawning Raft update so any concurrent acks=-1
+                // Produce waits for this joining follower before acknowledging.
+                self.pending_isr_additions
+                    .entry(key)
+                    .or_default()
+                    .insert(follower_id);
+            }
             let broker = Arc::clone(self);
             let t_name = topic.to_string();
             tokio::spawn(async move {
@@ -576,19 +651,39 @@ impl BrokerState {
         add_isr_replica: Option<i32>,
     ) {
         let _guard = self.partition_update_lock.lock().await;
-        let part_opt = self.raft.with_metadata(|m| {
-            m.topics
+        let (part_opt, add_replica_alive) = self.raft.with_metadata(|m| {
+            let p = m
+                .topics
                 .get(topic)
                 .and_then(|t| t.partitions.get(&partition))
-                .cloned()
+                .cloned();
+            let alive = add_isr_replica
+                .map(|fid| m.brokers.get(&fid).is_some_and(|b| b.alive))
+                .unwrap_or(true);
+            (p, alive)
         });
-        let Some(part) = part_opt else { return };
+        let Some(part) = part_opt else {
+            if let Some(fid) = add_isr_replica
+                && let Some(mut pending) = self
+                    .pending_isr_additions
+                    .get_mut(&(topic.to_string(), partition))
+            {
+                pending.remove(&fid);
+            }
+            return;
+        };
+        if add_isr_replica.is_some() && part.leader != self.config.broker_id {
+            self.pending_isr_additions
+                .remove(&(topic.to_string(), partition));
+            return;
+        }
 
         let mut new_isr = part.isr.clone();
         let mut new_offline = part.offline_replicas.clone();
         let mut changed = false;
 
         if let Some(fid) = add_isr_replica
+            && add_replica_alive
             && part.replicas.contains(&fid)
             && !new_isr.contains(&fid)
         {
@@ -629,10 +724,17 @@ impl BrokerState {
         }
 
         if !changed {
+            if let Some(fid) = add_isr_replica
+                && let Some(mut pending) = self
+                    .pending_isr_additions
+                    .get_mut(&(topic.to_string(), partition))
+            {
+                pending.remove(&fid);
+            }
             return;
         }
 
-        let _ = self
+        let res = self
             .raft
             .apply(MetadataCommand::UpdatePartitionState {
                 topic: topic.to_string(),
@@ -646,6 +748,14 @@ impl BrokerState {
                 removing_replicas: new_removing,
             })
             .await;
+        if res.is_ok()
+            && let Some(fid) = add_isr_replica
+            && let Some(mut pending) = self
+                .pending_isr_additions
+                .get_mut(&(topic.to_string(), partition))
+        {
+            pending.remove(&fid);
+        }
     }
 
     /// Create a topic with rack-aware round-robin replica assignment (or explicit assignments) via Raft.
@@ -996,7 +1106,7 @@ impl BrokerState {
                 if !entries.is_empty()
                     && self
                         .raft
-                        .apply_with_timeout(
+                        .apply_as_leader(
                             MetadataCommand::CommitOffsets {
                                 group_id,
                                 offsets: entries,
@@ -1006,7 +1116,7 @@ impl BrokerState {
                         .await
                         .is_err()
                 {
-                    return Err(ResponseError::CoordinatorNotAvailable);
+                    return Err(self.map_coordinator_persist_err());
                 }
             }
         }
@@ -1271,7 +1381,7 @@ impl BrokerState {
             },
         ];
         for cmd in cmds {
-            if self.raft.apply_with_timeout(cmd, timeout).await.is_err() {
+            if self.raft.apply_as_leader(cmd, timeout).await.is_err() {
                 return Err(self.map_coordinator_persist_err());
             }
         }
@@ -1313,7 +1423,7 @@ impl BrokerState {
             }
         };
         self.raft
-            .apply_with_timeout(cmd, Duration::from_secs(5))
+            .apply_as_leader(cmd, Duration::from_secs(5))
             .await
             .map(|_| ())
             .map_err(|_| self.map_coordinator_persist_err())
@@ -1354,7 +1464,7 @@ impl BrokerState {
             }
         };
         self.raft
-            .apply_with_timeout(cmd, Duration::from_secs(5))
+            .apply_as_leader(cmd, Duration::from_secs(5))
             .await
             .map(|_| ())
             .map_err(|_| self.map_coordinator_persist_err())
@@ -1391,14 +1501,19 @@ impl BrokerState {
                 txn_start_timestamp_ms: txn.txn_start_timestamp_ms,
                 last_update_ms: txn.last_update_ms,
             };
-            self.raft
-                .apply_with_timeout(
+            match self
+                .raft
+                .apply_as_leader(
                     MetadataCommand::UpsertTransaction(rec),
                     Duration::from_secs(5),
                 )
                 .await
-                .map(|_| ())
-                .map_err(|_| self.map_coordinator_persist_err())
+            {
+                Ok(MetadataResponse::StaleEpoch { .. }) | Err(_) => {
+                    Err(self.map_coordinator_persist_err())
+                }
+                Ok(_) => Ok(()),
+            }
         } else {
             Ok(())
         }
@@ -1567,6 +1682,7 @@ impl Broker {
             metrics: metrics.clone(),
             tls_connector,
             replica_progress: DashMap::new(),
+            pending_isr_additions: DashMap::new(),
             fetchers: Mutex::new(HashMap::new()),
             hydrated_coordinator_term: Mutex::new(0),
             rehydrate_until_log_index: AtomicU64::new(0),
@@ -1597,7 +1713,7 @@ impl Broker {
             .apply(MetadataCommand::RegisterBroker(reg))
             .await
             .context("register broker in raft metadata")?;
-        state.refresh_broker_lease(reg_ts);
+        state.refresh_broker_lease_if_locally_applied(reg_ts);
         // If initial cluster join/registration consumed a meaningful fraction of the lease
         // window, commit a fresh BrokerHeartbeat before opening client traffic so the broker
         // starts with a full controller-backed write lease.
@@ -1615,7 +1731,7 @@ impl Broker {
                 .await
                 .is_ok()
             {
-                state.refresh_broker_lease(hb_ts);
+                state.refresh_broker_lease_if_locally_applied(hb_ts);
             }
         }
 
@@ -1756,8 +1872,8 @@ impl Broker {
                         )
                         .await
                         .is_ok()
+                        && st.refresh_broker_lease_if_locally_applied(now)
                     {
-                        st.refresh_broker_lease(now);
                         next_wait = hb_interval
                             .saturating_sub(hb_started.elapsed())
                             .max(Duration::from_millis(50));
@@ -1948,7 +2064,7 @@ async fn check_isr_shrink(st: &Arc<BrokerState>, now_ms: i64) {
 
     for (topic_name, topic) in &meta.topics {
         for (&pid, part) in &topic.partitions {
-            if part.leader != my_id || part.isr.len() <= 1 {
+            if part.leader != my_id {
                 continue;
             }
             let key = (topic_name.clone(), pid);
@@ -1956,6 +2072,26 @@ async fn check_isr_shrink(st: &Arc<BrokerState>, now_ms: i64) {
                 continue;
             };
             let leo = log.log_end_offset();
+            if let Some(mut pending) = st.pending_isr_additions.get_mut(&key) {
+                let before = pending.len();
+                pending.retain(|&rid| {
+                    !part.isr.contains(&rid)
+                        && meta.brokers.get(&rid).is_some_and(|b| b.alive)
+                        && st
+                            .replica_progress
+                            .get(&key)
+                            .and_then(|m| m.get(&rid).cloned())
+                            .is_some_and(|p| {
+                                p.log_end_offset >= leo || now_ms - p.last_caught_up_ms <= lag_max
+                            })
+                });
+                if pending.len() != before {
+                    log.notifier().notify_waiters();
+                }
+            }
+            if part.isr.len() <= 1 {
+                continue;
+            }
             let mut shrunk = false;
             let mut new_isr = Vec::with_capacity(part.isr.len());
             for &rid in &part.isr {
@@ -2017,14 +2153,17 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
             failover_grace_elapsed && now_ms.saturating_sub(b.last_heartbeat_ms) > timeout_ms;
         if !b.alive || timed_out {
             dead_brokers.insert(bid);
-            if b.alive {
-                let _ = st
+            if b.alive
+                && st
                     .raft
-                    .apply_with_timeout(
+                    .apply_as_leader(
                         MetadataCommand::MarkBrokerDown { broker_id: bid },
                         Duration::from_secs(3),
                     )
-                    .await;
+                    .await
+                    .is_err()
+            {
+                return;
             }
         }
     }
@@ -2086,9 +2225,9 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                             new_epoch = part.leader_epoch + 1,
                             "controller electing partition leader"
                         );
-                        let _ = st
+                        if st
                             .raft
-                            .apply_with_timeout(
+                            .apply_as_leader(
                                 MetadataCommand::UpdatePartitionState {
                                     topic: topic_name.clone(),
                                     partition: pid,
@@ -2102,7 +2241,12 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                                 },
                                 Duration::from_secs(3),
                             )
-                            .await;
+                            .await
+                            .is_err()
+                            && !st.raft.is_leader()
+                        {
+                            return;
+                        }
                         if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
                             log.notifier().notify_waiters();
                         }
@@ -2124,9 +2268,9 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                                 offline = ?offline,
                                 "controller marking partition offline with preserved ISR"
                             );
-                            let _ = st
+                            if st
                                 .raft
-                                .apply_with_timeout(
+                                .apply_as_leader(
                                     MetadataCommand::UpdatePartitionState {
                                         topic: topic_name.clone(),
                                         partition: pid,
@@ -2140,7 +2284,12 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                                     },
                                     Duration::from_secs(3),
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                                && !st.raft.is_leader()
+                            {
+                                return;
+                            }
                             if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
                                 log.notifier().notify_waiters();
                             }
@@ -2165,9 +2314,9 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                     offline = ?offline,
                     "controller updating partition ISR/offline replicas"
                 );
-                let _ = st
+                if st
                     .raft
-                    .apply_with_timeout(
+                    .apply_as_leader(
                         MetadataCommand::UpdatePartitionState {
                             topic: topic_name.clone(),
                             partition: pid,
@@ -2181,7 +2330,12 @@ async fn check_broker_failover(st: &Arc<BrokerState>, now_ms: i64) {
                         },
                         Duration::from_secs(3),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    && !st.raft.is_leader()
+                {
+                    return;
+                }
                 if let Some(log) = st.logs.get(&(topic_name.clone(), pid)) {
                     log.notifier().notify_waiters();
                 }
@@ -2386,6 +2540,17 @@ mod tests {
 
         // Revoking the lease (e.g. MarkBrokerDown) immediately clears it.
         state.invalidate_broker_lease();
+        assert_eq!(state.lease_expires_at_ms.load(Ordering::Acquire), 0);
+        assert!(!state.has_broker_lease());
+
+        // Local-apply guard: when the local Raft state machine has NOT applied `hb_ts`
+        // (e.g. ForwardOk arrived while leader->follower AppendEntries was asymmetrically
+        // blocked or broker was marked down), refresh_broker_lease_if_locally_applied must
+        // refuse to extend the write lease.
+        assert!(
+            !state.refresh_broker_lease_if_locally_applied(now + 60_000),
+            "lease must never extend before local SM applies hb_ts"
+        );
         assert_eq!(state.lease_expires_at_ms.load(Ordering::Acquire), 0);
         assert!(!state.has_broker_lease());
     }

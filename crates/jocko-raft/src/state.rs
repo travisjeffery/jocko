@@ -243,7 +243,7 @@ impl ClusterMetadata {
             } => {
                 if let Some(b) = self.brokers.get_mut(&broker_id) {
                     b.alive = true;
-                    b.last_heartbeat_ms = timestamp_ms;
+                    b.last_heartbeat_ms = b.last_heartbeat_ms.max(timestamp_ms);
                 }
                 MetadataResponse::Ok
             }
@@ -422,6 +422,13 @@ impl ClusterMetadata {
                 MetadataResponse::Ok
             }
             MetadataCommand::UpsertTransaction(rec) => {
+                if let Some(existing) = self.transactions.get(&rec.transactional_id)
+                    && rec.coordinator_epoch < existing.coordinator_epoch
+                {
+                    return MetadataResponse::StaleEpoch {
+                        current_epoch: existing.coordinator_epoch,
+                    };
+                }
                 self.transactions.insert(rec.transactional_id.clone(), rec);
                 MetadataResponse::Ok
             }

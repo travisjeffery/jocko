@@ -253,17 +253,26 @@ impl RaftController {
                         match fwd_res {
                             Ok(Ok(RaftRpcResponse::ForwardOk { response, version })) => {
                                 // Wait until the local state machine applies at least `version`.
+                                // Fail closed on timeout so callers (e.g. BrokerHeartbeat lease
+                                // renewal) never treat stale local metadata as caught up.
                                 let wait_dur = deadline
                                     .saturating_duration_since(Instant::now())
                                     .min(Duration::from_secs(2));
-                                let _ = tokio::time::timeout(wait_dur, async {
+                                let synced = tokio::time::timeout(wait_dur, async {
                                     while *rx.borrow() < version {
                                         if rx.changed().await.is_err() {
                                             break;
                                         }
                                     }
                                 })
-                                .await;
+                                .await
+                                .is_ok()
+                                    && *rx.borrow() >= version;
+                                if !synced {
+                                    return Err(anyhow!(
+                                        "timed out waiting for local state machine to reach version {version}"
+                                    ));
+                                }
                                 return Ok(response);
                             }
                             Ok(Ok(RaftRpcResponse::ForwardRedirect { .. }))
@@ -292,6 +301,33 @@ impl RaftController {
                     sleep(Duration::from_millis(100)).await;
                 }
             }
+        }
+    }
+
+    /// Apply a `MetadataCommand` strictly as the local Raft leader without ever forwarding
+    /// to another node. Used for coordinator and controller writes so a deposed leader can
+    /// never forward a stale pre-failover snapshot to a newer leader and clobber metadata.
+    pub async fn apply_as_leader(
+        &self,
+        cmd: MetadataCommand,
+        max_wait: Duration,
+    ) -> Result<MetadataResponse> {
+        if self.leader_id() != Some(self.node_id) {
+            return Err(anyhow!(
+                "not raft leader; refusing to forward leader-only metadata write"
+            ));
+        }
+        match tokio::time::timeout(max_wait, self.raft.client_write(cmd)).await {
+            Ok(Ok(resp)) => Ok(resp.data),
+            Ok(Err(err)) => {
+                if matches!(err.api_error(), Some(ClientWriteError::ForwardToLeader(_))) {
+                    return Err(anyhow!("not raft leader (ForwardToLeader)"));
+                }
+                Err(anyhow!("leader-local raft write failed: {err}"))
+            }
+            Err(_) => Err(anyhow!(
+                "timed out waiting for leader-local raft quorum commit"
+            )),
         }
     }
 
