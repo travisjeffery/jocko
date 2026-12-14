@@ -1519,7 +1519,10 @@ impl PartitionLog {
                 let mut best_ts = -1i64;
                 let mut best_off = -1i64;
                 for seg in &g.segments {
-                    if seg.max_timestamp > best_ts && seg.max_timestamp_offset < visible_end {
+                    if seg.max_timestamp > best_ts
+                        && seg.max_timestamp_offset >= g.log_start_offset
+                        && seg.max_timestamp_offset < visible_end
+                    {
                         best_ts = seg.max_timestamp;
                         best_off = seg.max_timestamp_offset;
                     }
@@ -1798,16 +1801,28 @@ fn validate_batch_sequence<'a>(
         };
     }
 
-    let mut in_flight: Vec<(i64, i16, i32)> = Vec::new();
-    let mut dup_span: Option<(i64, i64, i64, i32)> = None;
+    let mut fresh_in_flight: Vec<(i64, i16, i32)> = Vec::new();
+    let mut dup_in_flight: Vec<(i64, i16, i32)> = Vec::new();
+    // (base_offset, last_offset, timestamp, record_count, first_dup_seq)
+    let mut dup_span: Option<(i64, i64, i64, i32, i32)> = None;
     let mut all_duplicates = true;
 
     for meta in metas {
         if meta.producer_id == NO_PRODUCER_ID || meta.base_sequence == NO_SEQUENCE {
+            if let Some((_, _, _, _, dup_seq)) = dup_span {
+                let expected = dup_in_flight
+                    .last()
+                    .map(|&(_, _, seq)| ProducerStateStore::next_sequence(seq))
+                    .unwrap_or(dup_seq);
+                return Err(StorageError::OutOfOrderSequenceNumber {
+                    expected,
+                    actual: meta.base_sequence,
+                });
+            }
             all_duplicates = false;
             continue;
         }
-        if let Some((_, prev_epoch, prev_last_seq)) = in_flight
+        if let Some((_, prev_epoch, prev_last_seq)) = fresh_in_flight
             .iter_mut()
             .find(|(pid, _, _)| *pid == meta.producer_id)
         {
@@ -1823,36 +1838,58 @@ fn validate_batch_sequence<'a>(
             meta.last_sequence(),
         ) {
             Ok(()) => {
-                if let Some((_, _, _, dup_seq)) = dup_span {
+                if let Some((_, _, _, _, dup_seq)) = dup_span {
                     return Err(StorageError::OutOfOrderSequenceNumber {
                         expected: meta.base_sequence,
                         actual: dup_seq,
                     });
                 }
                 all_duplicates = false;
-                in_flight.push((meta.producer_id, meta.producer_epoch, meta.last_sequence()));
+                fresh_in_flight.push((meta.producer_id, meta.producer_epoch, meta.last_sequence()));
             }
             Err(StorageError::DuplicateSequenceNumber {
                 base_offset,
                 last_offset,
                 timestamp,
             }) => {
-                if !in_flight.is_empty() {
-                    let expected = in_flight
-                        .last()
-                        .map(|&(_, _, seq)| ProducerStateStore::next_sequence(seq))
+                if !all_duplicates {
+                    let expected = producer_state
+                        .producers
+                        .get(&meta.producer_id)
+                        .and_then(|entry| entry.recent_batches.back())
+                        .map(|last| ProducerStateStore::next_sequence(last.last_sequence))
                         .unwrap_or(0);
                     return Err(StorageError::OutOfOrderSequenceNumber {
                         expected,
                         actual: meta.base_sequence,
                     });
                 }
+                if let Some((_, prev_epoch, prev_last_seq)) = dup_in_flight
+                    .iter_mut()
+                    .find(|(pid, _, _)| *pid == meta.producer_id)
+                {
+                    validate_in_flight_continuation(prev_epoch, prev_last_seq, meta)?;
+                } else {
+                    dup_in_flight.push((
+                        meta.producer_id,
+                        meta.producer_epoch,
+                        meta.last_sequence(),
+                    ));
+                }
+                let batch_records = (last_offset - base_offset + 1) as i32;
                 dup_span = Some(match dup_span {
-                    None => (base_offset, last_offset, timestamp, meta.base_sequence),
-                    Some((first_base, prev_last, _, first_seq)) => (
+                    None => (
+                        base_offset,
+                        last_offset,
+                        timestamp,
+                        batch_records,
+                        meta.base_sequence,
+                    ),
+                    Some((first_base, prev_last, _, total_records, first_seq)) => (
                         first_base.min(base_offset),
                         prev_last.max(last_offset),
                         timestamp,
+                        total_records.saturating_add(batch_records),
                         first_seq,
                     ),
                 });
@@ -1861,13 +1898,14 @@ fn validate_batch_sequence<'a>(
         }
     }
 
-    if all_duplicates && let Some((base_offset, last_offset, timestamp, _)) = dup_span {
+    if all_duplicates && let Some((base_offset, last_offset, timestamp, record_count, _)) = dup_span
+    {
         return Ok(Some(AppendResult {
             base_offset,
             last_offset,
             log_append_time: timestamp,
             log_start_offset,
-            record_count: (last_offset - base_offset + 1) as i32,
+            record_count,
             duplicate: true,
         }));
     }

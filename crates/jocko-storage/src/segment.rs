@@ -1236,7 +1236,9 @@ impl Segment {
         max_offset: i64,
     ) -> Result<Option<(i64, i64, i32)>> {
         if self.size_bytes == 0
+            || min_offset >= max_offset
             || self.next_offset <= min_offset
+            || self.base_offset >= max_offset
             || (self.max_timestamp >= 0 && self.max_timestamp < target_ts)
         {
             return Ok(None);
@@ -1274,11 +1276,14 @@ impl Segment {
                 continue;
             }
             if meta.max_timestamp >= target_ts {
-                return Ok(Some((
-                    meta.base_offset.max(min_offset),
-                    meta.base_timestamp.max(meta.max_timestamp),
-                    meta.partition_leader_epoch,
-                )));
+                let offset = meta.base_offset.max(min_offset);
+                if offset < max_offset {
+                    return Ok(Some((
+                        offset,
+                        meta.base_timestamp.max(meta.max_timestamp),
+                        meta.partition_leader_epoch,
+                    )));
+                }
             }
         }
         Ok(None)

@@ -320,7 +320,11 @@ pub fn run_log_compaction(
         // Drop the old checkpoint first so a crash mid-swap can never leave a stale `.recovery`
         // vouching for a mismatched `.log`/`.index`/`.timeindex` set.
         let dst_recovery = dir.join(format!("{stem}{RECOVERY_SUFFIX}"));
-        let _ = fs::remove_file(&dst_recovery);
+        match fs::remove_file(&dst_recovery) {
+            Ok(()) => sync_dir(dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         for suffix in [LOG_SUFFIX, INDEX_SUFFIX, TIMEINDEX_SUFFIX] {
             let src = clean_dir.join(format!("{stem}{suffix}"));
             let dst = dir.join(format!("{stem}{suffix}"));

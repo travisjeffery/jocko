@@ -1571,4 +1571,144 @@ mod tests {
         assert_eq!(retry.base_offset, 1);
         assert_eq!(log3.log_end_offset(), 2);
     }
+
+    #[test]
+    fn multi_batch_mixed_non_idempotent_and_malformed_duplicate_sequences_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Commit pid=42 seq=0 (offset 0), interleave pid=99 seq=0 (offset 1), then pid=42 seq=1..=2 (offsets 2..=3).
+        let p42_s0 = make_idempotent_batch(42, 0, 0, false, &[(b"a0", Some(b"v0"))], 1000);
+        let p99_s0 = make_idempotent_batch(99, 0, 0, false, &[(b"b0", Some(b"v0"))], 1001);
+        let p42_s1 = make_idempotent_batch(42, 0, 1, false, &[(b"a1", Some(b"v1"))], 1002);
+        let p42_s2 = make_idempotent_batch(42, 0, 2, false, &[(b"a2", Some(b"v2"))], 1003);
+        let non_idem =
+            encode_simple_batch(&[(Some(b"ni"), Some(b"v"))], 1004, Compression::None).unwrap();
+
+        assert_eq!(
+            log.append_client_batches(&p42_s0, 1, true)
+                .unwrap()
+                .base_offset,
+            0
+        );
+        assert_eq!(
+            log.append_client_batches(&p99_s0, 1, true)
+                .unwrap()
+                .base_offset,
+            1
+        );
+        assert_eq!(
+            log.append_client_batches(&p42_s1, 1, true)
+                .unwrap()
+                .base_offset,
+            2
+        );
+        assert_eq!(
+            log.append_client_batches(&p42_s2, 1, true)
+                .unwrap()
+                .base_offset,
+            3
+        );
+        assert_eq!(log.log_end_offset(), 4);
+
+        // 1. Mixed [non_idempotent, committed-dup] and [committed-dup, non_idempotent] must be rejected
+        //    atomically without silently appending the duplicate batch to the WAL.
+        let mut ni_then_dup = [non_idem.as_ref(), p42_s0.as_ref()].concat();
+        assert!(matches!(
+            log.append_client_batches_mut(&mut ni_then_dup, 1, true),
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 3,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            log.append_client_batches(&[non_idem.as_ref(), p42_s0.as_ref()].concat(), 1, true),
+            Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 3,
+                actual: 0
+            })
+        ));
+        assert_eq!(log.log_end_offset(), 4);
+
+        let mut dup_then_ni = [p42_s0.as_ref(), non_idem.as_ref()].concat();
+        assert!(matches!(
+            log.append_client_batches_mut(&mut dup_then_ni, 1, true),
+            Err(StorageError::OutOfOrderSequenceNumber { .. })
+        ));
+        assert!(matches!(
+            log.append_client_batches(&[p42_s0.as_ref(), non_idem.as_ref()].concat(), 1, true),
+            Err(StorageError::OutOfOrderSequenceNumber { .. })
+        ));
+        assert_eq!(log.log_end_offset(), 4);
+
+        // 2. Malformed committed-duplicate payloads ([seq=0, seq=0], [seq=1, seq=0], [seq=0, seq=2])
+        //    must be rejected instead of returning duplicate=true.
+        for (mut payload, expected, actual) in [
+            ([p42_s0.as_ref(), p42_s0.as_ref()].concat(), 1, 0),
+            ([p42_s1.as_ref(), p42_s0.as_ref()].concat(), 2, 0),
+            ([p42_s0.as_ref(), p42_s2.as_ref()].concat(), 1, 2),
+        ] {
+            let err = log
+                .append_client_batches_mut(&mut payload, 1, true)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    StorageError::OutOfOrderSequenceNumber {
+                        expected: e,
+                        actual: a
+                    } if e == expected && a == actual
+                ),
+                "unexpected error {err:?} for expected={expected}, actual={actual}"
+            );
+        }
+        assert_eq!(log.log_end_offset(), 4);
+
+        // 3. Valid consecutive duplicate retry across interleaved offsets returns exact accumulated record_count.
+        let mut valid_interleaved_dup = [p42_s0.as_ref(), p42_s1.as_ref()].concat();
+        let dup = log
+            .append_client_batches_mut(&mut valid_interleaved_dup, 1, true)
+            .unwrap();
+        assert!(dup.duplicate);
+        assert_eq!(
+            (dup.base_offset, dup.last_offset, dup.record_count),
+            (0, 2, 2)
+        );
+        assert_eq!(log.log_end_offset(), 4);
+    }
+
+    #[test]
+    fn list_offsets_respects_log_start_and_visible_end_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let log = PartitionLog::open(tmp.path(), LogConfig::default()).unwrap();
+
+        // Append a 3-record batch [0..=2] with timestamp 1000, advance HW only to 1 (mid-batch).
+        let multi = encode_simple_batch(
+            &[
+                (Some(b"k0"), Some(b"v0")),
+                (Some(b"k1"), Some(b"v1")),
+                (Some(b"k2"), Some(b"v2")),
+            ],
+            1000,
+            Compression::None,
+        )
+        .unwrap();
+        log.append_client_batches(&multi, 1, false).unwrap();
+        log.set_high_watermark(1);
+        assert_eq!(log.delete_records_before(1).unwrap(), 1);
+
+        // Now log_start_offset == visible_end == 1; timestamp lookup must not return offset >= visible_end.
+        assert_eq!(
+            log.list_offsets(1000, IsolationLevel::ReadUncommitted)
+                .unwrap(),
+            (-1, -1, -1)
+        );
+        // MAX_TIMESTAMP must not return an offset below log_start_offset (max_timestamp_offset == 0 < 1).
+        assert_eq!(
+            log.list_offsets(MAX_TIMESTAMP, IsolationLevel::ReadUncommitted)
+                .unwrap()
+                .0,
+            -1
+        );
+    }
 }
