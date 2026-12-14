@@ -297,6 +297,13 @@ impl ClusterMetadata {
                 let Some(p) = t.partitions.get_mut(&partition) else {
                     return MetadataResponse::NotFound;
                 };
+                if leader_epoch < p.leader_epoch
+                    || (leader_epoch == p.leader_epoch && leader != p.leader && p.leader >= 0)
+                {
+                    return MetadataResponse::StaleEpoch {
+                        current_epoch: p.leader_epoch,
+                    };
+                }
                 p.leader = leader;
                 p.leader_epoch = leader_epoch;
                 p.replicas = replicas;
@@ -532,6 +539,7 @@ pub enum MetadataResponse {
     Ok,
     AlreadyExists,
     NotFound,
+    StaleEpoch { current_epoch: i32 },
     TopicCreated { topic_id: Uuid },
     ProducerIdRange { start: i64, count: i64 },
 }

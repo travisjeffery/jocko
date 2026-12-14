@@ -398,4 +398,145 @@ mod tests {
         assert_eq!(s2.error, None);
         assert_eq!(s2.assignment, Bytes::from_static(b"part0"));
     }
+
+    #[tokio::test]
+    async fn classic_sync_group_with_empty_assignments_marks_state_changed() {
+        let coord = GroupCoordinator::new(Duration::from_millis(10));
+        let j1 = coord
+            .join_group(JoinGroupRequestData {
+                group_id: "g-empty-sync".into(),
+                member_id: String::new(),
+                group_instance_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                protocol_type: "consumer".into(),
+                protocols: vec![("range".into(), Bytes::from_static(b"sub"))],
+                session_timeout_ms: 10_000,
+                rebalance_timeout_ms: 10_000,
+                require_known_member_id: false,
+            })
+            .await;
+        assert_eq!(j1.error, None);
+
+        let sync = coord
+            .sync_group(
+                "g-empty-sync",
+                j1.generation_id,
+                &j1.member_id,
+                None,
+                vec![],
+            )
+            .await;
+        assert_eq!(sync.error, None);
+        assert!(sync.state_changed);
+        assert_eq!(
+            coord.describe_group("g-empty-sync").unwrap().state,
+            GroupState::Stable
+        );
+
+        // Subsequent follower/duplicate sync on already-Stable group does not mark state_changed.
+        let dup = coord
+            .sync_group(
+                "g-empty-sync",
+                j1.generation_id,
+                &j1.member_id,
+                None,
+                vec![],
+            )
+            .await;
+        assert_eq!(dup.error, None);
+        assert!(!dup.state_changed);
+    }
+
+    #[test]
+    fn kip848_validate_offset_commit_fences_unknown_stale_and_static_members() {
+        let coord = Kip848Coordinator::default();
+        let tid = Uuid::new_v4();
+        let mut topics = HashMap::new();
+        topics.insert("events".to_string(), (tid, 2));
+
+        let m1 = coord.heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "cg-oc".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: Some("inst-1".into()),
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                owned_partitions: None,
+            },
+            &topics,
+        );
+        assert_eq!(m1.error, None);
+
+        // Valid member at current epoch succeeds.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", m1.member_epoch, &m1.member_id, Some("inst-1")),
+            None
+        );
+        // Unknown member is rejected.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", m1.member_epoch, "zombie-member", None),
+            Some(ResponseError::UnknownMemberId)
+        );
+        // Bogus/stale member epoch is rejected.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", 999, &m1.member_id, Some("inst-1")),
+            Some(ResponseError::StaleMemberEpoch)
+        );
+        // Wrong member for active static instance is fenced.
+        assert_eq!(
+            coord.validate_offset_commit("cg-oc", m1.member_epoch, "other-member", Some("inst-1")),
+            Some(ResponseError::FencedInstanceId)
+        );
+    }
+
+    #[test]
+    fn transaction_coordinator_prepare_retry_fencing_and_monotonic_epoch() {
+        let tx = TransactionCoordinator::new();
+        let init = tx
+            .init_transactional_producer("txn-prepare", 30_000, -1, -1, || 10)
+            .unwrap();
+        assert_eq!(init.coordinator_epoch, 1);
+
+        tx.add_partitions_to_txn("txn-prepare", 10, 0, &[("orders".into(), 0)], false)
+            .unwrap();
+        let plan = tx
+            .begin_end_txn("txn-prepare", 10, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.coordinator_epoch, 1);
+
+        // Duplicate EndTxn and InitProducerId while in PrepareCommit must return retriable ConcurrentTransactions.
+        assert_eq!(
+            tx.begin_end_txn("txn-prepare", 10, 0, true).unwrap_err(),
+            ResponseError::ConcurrentTransactions
+        );
+        assert_eq!(
+            tx.init_transactional_producer("txn-prepare", 30_000, -1, -1, || 11)
+                .unwrap_err(),
+            ResponseError::ConcurrentTransactions
+        );
+
+        // Failover hydration advances coordinator_epoch monotonically and resumes PrepareCommit plan.
+        let snap = tx.snapshot_transaction("txn-prepare").unwrap();
+        let tx_failover = TransactionCoordinator::new();
+        let pending = tx_failover.replace_all_with_epoch(vec![snap], 4);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].coordinator_epoch, 4);
+        assert_eq!(tx_failover.current_coordinator_epoch(), 4);
+
+        // Completing allows subsequent InitProducerId, while mismatched producer_id is fenced.
+        tx_failover.complete_end_txn("txn-prepare", true);
+        assert_eq!(
+            tx_failover
+                .init_transactional_producer("txn-prepare", 30_000, 999, 0, || 12)
+                .unwrap_err(),
+            ResponseError::ProducerFenced
+        );
+    }
 }

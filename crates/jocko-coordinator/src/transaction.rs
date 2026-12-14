@@ -2,6 +2,7 @@ use kafka_protocol::error::ResponseError;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> i64 {
@@ -116,9 +117,19 @@ pub struct TransactionDescription {
 }
 
 /// Thread-safe Apache Kafka Transaction Coordinator (KIP-98 / KIP-360 / KIP-890).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TransactionCoordinator {
     txns: Arc<Mutex<HashMap<String, TransactionMetadata>>>,
+    coordinator_epoch: Arc<AtomicI32>,
+}
+
+impl Default for TransactionCoordinator {
+    fn default() -> Self {
+        Self {
+            txns: Arc::new(Mutex::new(HashMap::new())),
+            coordinator_epoch: Arc::new(AtomicI32::new(1)),
+        }
+    }
 }
 
 impl TransactionCoordinator {
@@ -126,8 +137,31 @@ impl TransactionCoordinator {
         Self::default()
     }
 
+    /// Return the current monotonic coordinator epoch.
+    pub fn current_coordinator_epoch(&self) -> i32 {
+        self.coordinator_epoch.load(Ordering::Acquire).max(1)
+    }
+
+    /// Advance the coordinator epoch monotonically (e.g., from the active Raft term on failover).
+    pub fn set_coordinator_epoch(&self, epoch: i32) {
+        let target = epoch.max(1);
+        let mut cur = self.coordinator_epoch.load(Ordering::Acquire);
+        while target > cur {
+            match self.coordinator_epoch.compare_exchange(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Restore persisted transaction metadata (e.g., on startup from Raft state).
     pub fn restore(&self, meta: TransactionMetadata) {
+        self.set_coordinator_epoch(meta.coordinator_epoch);
         self.txns.lock().insert(meta.transactional_id.clone(), meta);
     }
 
@@ -139,10 +173,30 @@ impl TransactionCoordinator {
     /// Replace all in-memory transaction state from Raft metadata on startup or failover,
     /// returning any `PrepareCommit` / `PrepareAbort` plans whose marker writes must be resumed.
     pub fn replace_all(&self, items: Vec<TransactionMetadata>) -> Vec<EndTxnPlan> {
+        let cur = self.current_coordinator_epoch();
+        self.replace_all_with_epoch(items, cur)
+    }
+
+    /// Replace all in-memory transaction state from Raft metadata and advance `coordinator_epoch`
+    /// monotonically to at least `min_coordinator_epoch` (and strictly above any persisted epoch
+    /// when `min_coordinator_epoch` reflects a new Raft term), returning pending 2PC plans.
+    pub fn replace_all_with_epoch(
+        &self,
+        items: Vec<TransactionMetadata>,
+        min_coordinator_epoch: i32,
+    ) -> Vec<EndTxnPlan> {
+        let max_persisted = items.iter().map(|m| m.coordinator_epoch).max().unwrap_or(0);
+        let eff_epoch = min_coordinator_epoch.max(max_persisted).max(1);
+        self.set_coordinator_epoch(eff_epoch);
+        let eff_epoch = self.current_coordinator_epoch();
+
         let mut map = self.txns.lock();
         map.clear();
         let mut pending = Vec::new();
-        for meta in items {
+        for mut meta in items {
+            if meta.coordinator_epoch < eff_epoch {
+                meta.coordinator_epoch = eff_epoch;
+            }
             if matches!(meta.state, TxnState::PrepareCommit | TxnState::PrepareAbort) {
                 let committed = meta.state == TxnState::PrepareCommit;
                 pending.push(EndTxnPlan {
@@ -160,6 +214,40 @@ impl TransactionCoordinator {
                 });
             }
             map.insert(meta.transactional_id.clone(), meta);
+        }
+        pending
+    }
+
+    /// Collect transactions stuck in `PrepareCommit` or `PrepareAbort` whose last update was at
+    /// least 1 second ago, so the background loop retries unfinished marker writes without racing
+    /// an active foreground `EndTxn` RPC.
+    pub fn collect_pending_end_txns(&self) -> Vec<EndTxnPlan> {
+        let now = now_ms();
+        let eff_epoch = self.current_coordinator_epoch();
+        let mut map = self.txns.lock();
+        let mut pending = Vec::new();
+        for txn in map.values_mut() {
+            if matches!(txn.state, TxnState::PrepareCommit | TxnState::PrepareAbort)
+                && now.saturating_sub(txn.last_update_ms) >= 1_000
+            {
+                if txn.coordinator_epoch < eff_epoch {
+                    txn.coordinator_epoch = eff_epoch;
+                }
+                let committed = txn.state == TxnState::PrepareCommit;
+                pending.push(EndTxnPlan {
+                    transactional_id: txn.transactional_id.clone(),
+                    producer_id: txn.producer_id,
+                    producer_epoch: txn.producer_epoch,
+                    coordinator_epoch: txn.coordinator_epoch,
+                    committed,
+                    partitions: txn.partitions.iter().cloned().collect(),
+                    staged_offsets: if committed {
+                        txn.staged_offsets.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                });
+            }
         }
         pending
     }
@@ -183,14 +271,26 @@ impl TransactionCoordinator {
         let mut map = self.txns.lock();
         let now = now_ms();
 
+        let coord_epoch = self.current_coordinator_epoch();
+
         if let Some(existing) = map.get_mut(transactional_id) {
-            // KIP-360 epoch bumping: if client passed matching pid & epoch, bump cleanly;
-            // if client passed stale epoch (and non-negative), fence it.
+            if matches!(
+                existing.state,
+                TxnState::PrepareCommit | TxnState::PrepareAbort
+            ) {
+                return Err(ResponseError::ConcurrentTransactions);
+            }
+
+            // KIP-360 epoch bumping: fence mismatched producer id or stale epoch.
             if req_producer_id >= 0
-                && req_producer_id == existing.producer_id
-                && req_producer_epoch < existing.producer_epoch
+                && (req_producer_id != existing.producer_id
+                    || req_producer_epoch < existing.producer_epoch)
             {
                 return Err(ResponseError::ProducerFenced);
+            }
+
+            if existing.coordinator_epoch < coord_epoch {
+                existing.coordinator_epoch = coord_epoch;
             }
 
             let fenced_abort_plan = if existing.state == TxnState::Ongoing {
@@ -233,7 +333,7 @@ impl TransactionCoordinator {
                 transactional_id: transactional_id.to_string(),
                 producer_id: pid,
                 producer_epoch: 0,
-                coordinator_epoch: 1,
+                coordinator_epoch: coord_epoch,
                 txn_timeout_ms,
                 state: TxnState::Empty,
                 partitions: BTreeSet::new(),
@@ -246,7 +346,7 @@ impl TransactionCoordinator {
             Ok(InitTxnResult {
                 producer_id: pid,
                 producer_epoch: 0,
-                coordinator_epoch: 1,
+                coordinator_epoch: coord_epoch,
                 fenced_abort_plan: None,
             })
         }
@@ -330,7 +430,10 @@ impl TransactionCoordinator {
                 txn.staged_offsets.clear();
             }
             TxnState::Ongoing => {}
-            _ => return Err(ResponseError::InvalidTxnState),
+            TxnState::PrepareCommit | TxnState::PrepareAbort => {
+                return Err(ResponseError::ConcurrentTransactions);
+            }
+            TxnState::Dead => return Err(ResponseError::InvalidTxnState),
         }
 
         txn.groups.insert(group_id.to_string());
@@ -355,8 +458,12 @@ impl TransactionCoordinator {
         if txn.producer_id != producer_id || txn.producer_epoch != producer_epoch {
             return Err(ResponseError::ProducerFenced);
         }
-        if txn.state != TxnState::Ongoing {
-            return Err(ResponseError::InvalidTxnState);
+        match txn.state {
+            TxnState::Ongoing => {}
+            TxnState::PrepareCommit | TxnState::PrepareAbort => {
+                return Err(ResponseError::ConcurrentTransactions);
+            }
+            _ => return Err(ResponseError::InvalidTxnState),
         }
 
         let group_entry = txn.staged_offsets.entry(group_id.to_string()).or_default();
@@ -390,11 +497,18 @@ impl TransactionCoordinator {
         match txn.state {
             TxnState::CompleteCommit if committed => Ok(None),
             TxnState::CompleteAbort if !committed => Ok(None),
+            TxnState::PrepareCommit | TxnState::PrepareAbort => {
+                Err(ResponseError::ConcurrentTransactions)
+            }
             TxnState::Empty if !committed => {
                 txn.state = TxnState::CompleteAbort;
                 Ok(None)
             }
             TxnState::Ongoing => {
+                let eff_epoch = self.current_coordinator_epoch();
+                if txn.coordinator_epoch < eff_epoch {
+                    txn.coordinator_epoch = eff_epoch;
+                }
                 txn.state = if committed {
                     TxnState::PrepareCommit
                 } else {

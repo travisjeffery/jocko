@@ -471,7 +471,7 @@ pub async fn dispatch_request(
         }
         ApiKey::Heartbeat => {
             let req = HeartbeatRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_heartbeat(broker, &ctx, req);
+            let resp = groups::handle_heartbeat(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -501,7 +501,7 @@ pub async fn dispatch_request(
         }
         ApiKey::OffsetFetch => {
             let req = OffsetFetchRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_offset_fetch(broker, &ctx, req);
+            let resp = groups::handle_offset_fetch(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -511,7 +511,7 @@ pub async fn dispatch_request(
         }
         ApiKey::DescribeGroups => {
             let req = DescribeGroupsRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_describe_groups(broker, &ctx, req);
+            let resp = groups::handle_describe_groups(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -521,7 +521,7 @@ pub async fn dispatch_request(
         }
         ApiKey::ListGroups => {
             let req = ListGroupsRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_list_groups(broker, &ctx, req);
+            let resp = groups::handle_list_groups(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -561,7 +561,7 @@ pub async fn dispatch_request(
         }
         ApiKey::ConsumerGroupDescribe => {
             let req = ConsumerGroupDescribeRequest::decode(&mut cursor, api_version)?;
-            let resp = groups::handle_consumer_group_describe(broker, &ctx, req);
+            let resp = groups::handle_consumer_group_describe(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -641,7 +641,7 @@ pub async fn dispatch_request(
         }
         ApiKey::DescribeTransactions => {
             let req = DescribeTransactionsRequest::decode(&mut cursor, api_version)?;
-            let resp = transactions::handle_describe_transactions(broker, &ctx, req);
+            let resp = transactions::handle_describe_transactions(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,
@@ -651,7 +651,7 @@ pub async fn dispatch_request(
         }
         ApiKey::ListTransactions => {
             let req = ListTransactionsRequest::decode(&mut cursor, api_version)?;
-            let resp = transactions::handle_list_transactions(broker, &ctx, req);
+            let resp = transactions::handle_list_transactions(broker, &ctx, req).await;
             Ok(DispatchResult::Reply(encode_response(
                 api_key,
                 api_version,

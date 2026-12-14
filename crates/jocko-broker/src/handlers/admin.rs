@@ -418,7 +418,7 @@ pub fn handle_delete_records(
                 );
                 continue;
             };
-            if pmeta.leader != my_id {
+            if pmeta.leader != my_id || !broker.has_broker_lease() {
                 parts.push(
                     DeleteRecordsPartitionResult::default()
                         .with_partition_index(p.partition_index)
@@ -817,11 +817,7 @@ pub fn handle_describe_cluster(
     _req: DescribeClusterRequest,
 ) -> DescribeClusterResponse {
     let meta = broker.metadata_snapshot();
-    let controller_id = broker
-        .raft
-        .leader_id()
-        .map(|id| id as i32)
-        .unwrap_or(broker.config.broker_id);
+    let controller_id = broker.raft.leader_id().map(|id| id as i32).unwrap_or(-1);
     let brokers: Vec<DescribeClusterBroker> = meta
         .brokers
         .values()

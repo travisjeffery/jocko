@@ -530,11 +530,7 @@ pub async fn handle_metadata(
         })
         .collect();
 
-    let controller_id = broker
-        .raft
-        .leader_id()
-        .map(|id| id as i32)
-        .unwrap_or(broker.config.broker_id);
+    let controller_id = broker.raft.leader_id().map(|id| id as i32).unwrap_or(-1);
 
     let mut topic_responses = Vec::new();
     let request_all = match &req.topics {
@@ -1131,7 +1127,7 @@ pub async fn handle_produce_mut(
     let mut total_bytes = 0usize;
     let mut total_records = 0u64;
     let mut topic_responses = Vec::with_capacity(parsed.topics.len());
-    let mut pending_acks: Vec<(usize, usize, String, i32, i64, i32)> = Vec::new();
+    let mut pending_acks: Vec<(usize, usize, String, i32, i64, i32, i32)> = Vec::new();
 
     for (t_idx, topic_data) in parsed.topics.into_iter().enumerate() {
         let raw_name = if topic_data.name.is_empty() {
@@ -1220,7 +1216,7 @@ pub async fn handle_produce_mut(
                 ));
                 continue;
             };
-            if pmeta.leader != my_id {
+            if pmeta.leader != my_id || !broker.has_broker_lease() {
                 part_responses.push(produce_err(pdata.index, ResponseError::NotLeaderOrFollower));
                 continue;
             }
@@ -1264,6 +1260,7 @@ pub async fn handle_produce_mut(
                             pdata.index,
                             target_leo,
                             min_insync_replicas,
+                            pmeta.leader_epoch,
                         ));
                     }
 
@@ -1295,22 +1292,32 @@ pub async fn handle_produce_mut(
 
     if !pending_acks.is_empty() {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        for (t_idx, p_idx, topic_name, pid, target_leo, min_isr) in pending_acks {
+        for (t_idx, p_idx, topic_name, pid, target_leo, min_isr, append_epoch) in pending_acks {
             let Ok(log) = broker.open_or_get_log(&topic_name, pid) else {
                 continue;
             };
             let notify = log.notifier();
             loop {
-                if log.high_watermark() >= target_leo {
-                    break;
-                }
-                let isr_len = broker.raft.with_metadata(|m| {
+                let (still_leader, isr_len) = broker.raft.with_metadata(|m| {
                     m.topics
                         .get(&topic_name)
                         .and_then(|t| t.partitions.get(&pid))
-                        .map(|p| p.isr.len() as i32)
-                        .unwrap_or(0)
+                        .map(|p| {
+                            (
+                                p.leader == my_id && p.leader_epoch == append_epoch,
+                                p.isr.len() as i32,
+                            )
+                        })
+                        .unwrap_or((false, 0))
                 });
+                if !still_leader || !broker.has_broker_lease() {
+                    topic_responses[t_idx].partition_responses[p_idx].error_code =
+                        ResponseError::NotLeaderOrFollower.code();
+                    break;
+                }
+                if log.high_watermark() >= target_leo {
+                    break;
+                }
                 if isr_len < min_isr {
                     topic_responses[t_idx].partition_responses[p_idx].error_code =
                         ResponseError::NotEnoughReplicasAfterAppend.code();
@@ -1453,7 +1460,7 @@ async fn handle_produce_single_mut(
                 -1,
             )
         } else if let Some(pmeta) = tmeta.partitions.get(&parsed.partition_index) {
-            if pmeta.leader != my_id {
+            if pmeta.leader != my_id || !broker.has_broker_lease() {
                 (
                     topic_name,
                     tid,
@@ -1500,17 +1507,29 @@ async fn handle_produce_single_mut(
                                         Instant::now() + Duration::from_millis(timeout_ms);
                                     let notify = log.notifier();
                                     let pid = parsed.partition_index;
+                                    let append_epoch = pmeta.leader_epoch;
                                     loop {
+                                        let (still_leader, isr_len) =
+                                            broker.raft.with_metadata(|m| {
+                                                m.topics
+                                                    .get(topic_name)
+                                                    .and_then(|t| t.partitions.get(&pid))
+                                                    .map(|p| {
+                                                        (
+                                                            p.leader == my_id
+                                                                && p.leader_epoch == append_epoch,
+                                                            p.isr.len() as i32,
+                                                        )
+                                                    })
+                                                    .unwrap_or((false, 0))
+                                            });
+                                        if !still_leader || !broker.has_broker_lease() {
+                                            err_code = ResponseError::NotLeaderOrFollower.code();
+                                            break;
+                                        }
                                         if log.high_watermark() >= target_leo {
                                             break;
                                         }
-                                        let isr_len = broker.raft.with_metadata(|m| {
-                                            m.topics
-                                                .get(topic_name)
-                                                .and_then(|t| t.partitions.get(&pid))
-                                                .map(|p| p.isr.len() as i32)
-                                                .unwrap_or(0)
-                                        });
                                         if isr_len < min_insync_replicas {
                                             err_code =
                                                 ResponseError::NotEnoughReplicasAfterAppend.code();
@@ -1722,7 +1741,8 @@ pub fn try_handle_produce_group_mut(
     let Some(pmeta) = tmeta.partitions.get(&first.partition_index) else {
         return Ok(None);
     };
-    if pmeta.leader != broker.config.broker_id || pmeta.isr.len() > 1 {
+    if pmeta.leader != broker.config.broker_id || pmeta.isr.len() > 1 || !broker.has_broker_lease()
+    {
         return Ok(None);
     }
     let min_insync_replicas = if tmeta.configs.is_empty() {
