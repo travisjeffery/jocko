@@ -2,7 +2,7 @@ use crate::batch::parse_batch_v2_header;
 use crate::config::LogConfig;
 use crate::error::{Result, StorageError};
 use crate::segment::{
-    INDEX_SUFFIX, LOG_SUFFIX, RECOVERY_SUFFIX, Segment, TIMEINDEX_SUFFIX, segment_stem,
+    INDEX_SUFFIX, LOG_SUFFIX, RECOVERY_SUFFIX, Segment, TIMEINDEX_SUFFIX, segment_stem, sync_dir,
 };
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::records::{
@@ -317,14 +317,26 @@ pub fn run_log_compaction(
         drop(cleaned);
 
         let stem = segment_stem(base_offset);
-        for suffix in [LOG_SUFFIX, INDEX_SUFFIX, TIMEINDEX_SUFFIX, RECOVERY_SUFFIX] {
+        // Drop the old checkpoint first so a crash mid-swap can never leave a stale `.recovery`
+        // vouching for a mismatched `.log`/`.index`/`.timeindex` set.
+        let dst_recovery = dir.join(format!("{stem}{RECOVERY_SUFFIX}"));
+        match fs::remove_file(&dst_recovery) {
+            Ok(()) => sync_dir(dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for suffix in [LOG_SUFFIX, INDEX_SUFFIX, TIMEINDEX_SUFFIX] {
             let src = clean_dir.join(format!("{stem}{suffix}"));
             let dst = dir.join(format!("{stem}{suffix}"));
             if src.exists() {
                 fs::rename(&src, &dst)?;
-            } else if suffix == RECOVERY_SUFFIX {
-                let _ = fs::remove_file(&dst);
             }
+        }
+        sync_dir(dir)?;
+        let src_recovery = clean_dir.join(format!("{stem}{RECOVERY_SUFFIX}"));
+        if src_recovery.exists() {
+            fs::rename(&src_recovery, &dst_recovery)?;
+            sync_dir(dir)?;
         }
         let _ = fs::remove_dir_all(&clean_dir);
 

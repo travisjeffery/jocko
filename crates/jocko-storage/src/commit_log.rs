@@ -7,7 +7,7 @@ use crate::cleaner::{CleanupStats, run_delete_retention, run_log_compaction};
 use crate::config::{CompressionConfig, LogConfig};
 use crate::error::{Result, StorageError};
 use crate::producer_state::{AbortedTransaction, ActiveProducerInfo, ProducerStateStore};
-use crate::segment::{LOG_SUFFIX, Segment, SegmentSlice};
+use crate::segment::{LOG_SUFFIX, Segment, SegmentSlice, sync_dir};
 use bytes::Bytes;
 use kafka_protocol::records::{NO_PRODUCER_ID, NO_SEQUENCE};
 use parking_lot::RwLock;
@@ -140,6 +140,7 @@ impl PartitionLog {
             };
             if let Some(stem) = name_str.strip_suffix(LOG_SUFFIX)
                 && let Ok(base_offset) = stem.parse::<i64>()
+                && base_offset >= 0
             {
                 base_offsets.push(base_offset);
             }
@@ -150,28 +151,45 @@ impl PartitionLog {
         let mut segments = Vec::new();
         if base_offsets.is_empty() {
             segments.push(Segment::open(&dir, 0, config.index_interval_bytes, now)?);
+            sync_dir(&dir)?;
         } else {
             for base in base_offsets {
                 segments.push(Segment::open(&dir, base, config.index_interval_bytes, now)?);
             }
         }
 
-        let log_start_offset = segments.first().map(|s| s.base_offset).unwrap_or(0);
-        let leo = segments.last().map(|s| s.next_offset).unwrap_or(0);
+        let first_segment_base = segments.first().map(|s| s.base_offset).unwrap_or(0);
+        let leo = segments
+            .last()
+            .map(|s| s.next_offset)
+            .unwrap_or(first_segment_base);
         let (mut producer_state, has_snapshot_file) = ProducerStateStore::load_with_presence(&dir)?;
+        let log_start_offset = producer_state
+            .log_start_offset
+            .clamp(first_segment_base, leo);
         let replay_from = match producer_state.snapshot_offset {
-            Some(snap) if snap >= log_start_offset && snap <= leo => snap,
+            Some(snap) if snap >= first_segment_base && snap <= leo => snap,
             Some(_) => {
-                // Snapshot offset is out of range (e.g. post-crash truncation); rebuild from log.
+                // Snapshot offset is out of range (e.g. post-crash truncation); rebuild from log
+                // while preserving the durable logical `log_start_offset`.
                 producer_state = ProducerStateStore::default();
-                log_start_offset
+                first_segment_base
             }
             None if has_snapshot_file => {
-                // Legacy snapshot without snapshot_offset was written synchronously on every write.
-                leo
+                // Legacy snapshot without `snapshot_offset`: trust only up to the highest offset
+                // actually recorded in the snapshot and replay any un-snapshotted tail.
+                match producer_state.max_recorded_offset() {
+                    Some(snap) if snap >= first_segment_base && snap <= leo => snap,
+                    Some(snap) if snap > leo => {
+                        producer_state = ProducerStateStore::default();
+                        first_segment_base
+                    }
+                    _ => first_segment_base,
+                }
             }
-            None => log_start_offset,
+            None => first_segment_base,
         };
+        producer_state.log_start_offset = log_start_offset;
         if replay_from < leo {
             let seg_start = segments.partition_point(|s| s.next_offset <= replay_from);
             for seg in &segments[seg_start..] {
@@ -204,6 +222,7 @@ impl PartitionLog {
                 })?;
             }
         }
+        producer_state.prune_below(log_start_offset);
         if producer_state.leader_epochs.is_empty() && leo > 0 {
             producer_state.assign_leader_epoch(0, log_start_offset);
         }
@@ -277,7 +296,8 @@ impl PartitionLog {
     pub fn set_high_watermark(&self, hw: i64) {
         let mut g = self.inner.write();
         let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
-        let clamped = hw.clamp(g.log_start_offset, leo);
+        let low = g.log_start_offset.min(leo);
+        let clamped = hw.clamp(low, leo);
         if clamped > g.high_watermark {
             g.high_watermark = clamped;
             drop(g);
@@ -343,31 +363,12 @@ impl PartitionLog {
         }
 
         // Validate idempotent sequence/epoch across all batches before mutating the log.
-        for span in spans.as_slice() {
-            let meta = &span.meta;
-            match g.producer_state.validate_append(
-                meta.producer_id,
-                meta.producer_epoch,
-                meta.base_sequence,
-                meta.last_sequence(),
-            ) {
-                Ok(()) => {}
-                Err(StorageError::DuplicateSequenceNumber {
-                    base_offset,
-                    last_offset,
-                    timestamp,
-                }) => {
-                    return Ok(AppendResult {
-                        base_offset,
-                        last_offset,
-                        log_append_time: timestamp,
-                        log_start_offset: g.log_start_offset,
-                        record_count: (last_offset - base_offset + 1) as i32,
-                        duplicate: true,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
+        if let Some(dup) = validate_batch_sequence(
+            &g.producer_state,
+            g.log_start_offset,
+            spans.as_slice().iter().map(|s| &s.meta),
+        )? {
+            return Ok(dup);
         }
 
         let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
@@ -890,31 +891,12 @@ impl PartitionLog {
         leader_epoch: i32,
         now: i64,
     ) -> Result<AppendResult> {
-        for span in spans.iter() {
-            let meta = &span.meta;
-            match g.producer_state.validate_append(
-                meta.producer_id,
-                meta.producer_epoch,
-                meta.base_sequence,
-                meta.last_sequence(),
-            ) {
-                Ok(()) => {}
-                Err(StorageError::DuplicateSequenceNumber {
-                    base_offset,
-                    last_offset,
-                    timestamp,
-                }) => {
-                    return Ok(AppendResult {
-                        base_offset,
-                        last_offset,
-                        log_append_time: timestamp,
-                        log_start_offset: g.log_start_offset,
-                        record_count: (last_offset - base_offset + 1) as i32,
-                        duplicate: true,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
+        if let Some(dup) = validate_batch_sequence(
+            &g.producer_state,
+            g.log_start_offset,
+            spans.iter().map(|s| &s.meta),
+        )? {
+            return Ok(dup);
         }
 
         let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
@@ -989,31 +971,14 @@ impl PartitionLog {
             });
         }
 
-        for frame in &frames {
-            let meta = parse_batch_v2_header(frame, false)?;
-            match g.producer_state.validate_append(
-                meta.producer_id,
-                meta.producer_epoch,
-                meta.base_sequence,
-                meta.last_sequence(),
-            ) {
-                Ok(()) => {}
-                Err(StorageError::DuplicateSequenceNumber {
-                    base_offset,
-                    last_offset,
-                    timestamp,
-                }) => {
-                    return Ok(AppendResult {
-                        base_offset,
-                        last_offset,
-                        log_append_time: timestamp,
-                        log_start_offset: g.log_start_offset,
-                        record_count: (last_offset - base_offset + 1) as i32,
-                        duplicate: true,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
+        let metas: Vec<BatchMeta> = frames
+            .iter()
+            .map(|frame| parse_batch_v2_header(frame, false))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(dup) =
+            validate_batch_sequence(&g.producer_state, g.log_start_offset, metas.iter())?
+        {
+            return Ok(dup);
         }
 
         let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
@@ -1119,31 +1084,14 @@ impl PartitionLog {
         }
 
         // Validate idempotent sequence/epoch across all batches before mutating the log.
-        for frame in &frames {
-            let meta = parse_batch_v2_header(frame, false)?;
-            match g.producer_state.validate_append(
-                meta.producer_id,
-                meta.producer_epoch,
-                meta.base_sequence,
-                meta.last_sequence(),
-            ) {
-                Ok(()) => {}
-                Err(StorageError::DuplicateSequenceNumber {
-                    base_offset,
-                    last_offset,
-                    timestamp,
-                }) => {
-                    return Ok(AppendResult {
-                        base_offset,
-                        last_offset,
-                        log_append_time: timestamp,
-                        log_start_offset: g.log_start_offset,
-                        record_count: (last_offset - base_offset + 1) as i32,
-                        duplicate: true,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
+        let metas: Vec<BatchMeta> = frames
+            .iter()
+            .map(|frame| parse_batch_v2_header(frame, false))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(dup) =
+            validate_batch_sequence(&g.producer_state, g.log_start_offset, metas.iter())?
+        {
+            return Ok(dup);
         }
 
         let first_base_offset = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
@@ -1309,7 +1257,8 @@ impl PartitionLog {
         }
 
         let new_leo = g.segments.last().map(|s| s.next_offset).unwrap_or(0);
-        let clamped_hw = leader_hw.clamp(g.log_start_offset, new_leo);
+        let low = g.log_start_offset.min(new_leo);
+        let clamped_hw = leader_hw.clamp(low, new_leo);
         if clamped_hw > g.high_watermark {
             g.high_watermark = clamped_hw;
         }
@@ -1570,7 +1519,10 @@ impl PartitionLog {
                 let mut best_ts = -1i64;
                 let mut best_off = -1i64;
                 for seg in &g.segments {
-                    if seg.max_timestamp > best_ts && seg.max_timestamp_offset < visible_end {
+                    if seg.max_timestamp > best_ts
+                        && seg.max_timestamp_offset >= g.log_start_offset
+                        && seg.max_timestamp_offset < visible_end
+                    {
                         best_ts = seg.max_timestamp;
                         best_off = seg.max_timestamp_offset;
                     }
@@ -1579,7 +1531,9 @@ impl PartitionLog {
             }
             ts => {
                 for seg in &g.segments {
-                    if let Some(found) = seg.find_offset_by_timestamp(ts, visible_end)? {
+                    if let Some(found) =
+                        seg.find_offset_by_timestamp_in_range(g.log_start_offset, ts, visible_end)?
+                    {
                         return Ok(found);
                     }
                 }
@@ -1622,6 +1576,7 @@ impl PartitionLog {
             let start = g.log_start_offset;
             let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(start);
             let dir = g.dir.clone();
+            g.producer_state.log_start_offset = start;
             g.producer_state.prune_below(start);
             g.producer_state.persist_at(&dir, leo)?;
         }
@@ -1650,10 +1605,17 @@ impl PartitionLog {
             .last()
             .map(|s| s.next_offset)
             .unwrap_or(g.log_start_offset);
+        if g.log_start_offset > new_leo {
+            g.log_start_offset = new_leo;
+        }
         if g.high_watermark > new_leo {
             g.high_watermark = new_leo;
         }
-        g.producer_state.truncate_to(target_offset);
+        // Truncate producer state to the actual post-truncation LEO (`new_leo`) rather than raw
+        // `target_offset`, since `Segment::truncate_to` retains a multi-record batch that straddles
+        // `target_offset`.
+        g.producer_state.log_start_offset = g.log_start_offset;
+        g.producer_state.truncate_to(new_leo);
         let dir = g.dir.clone();
         g.producer_state.persist_at(&dir, new_leo)?;
         Ok(())
@@ -1675,6 +1637,7 @@ impl PartitionLog {
             g.log_start_offset = first.base_offset;
             let start = g.log_start_offset;
             let leo = g.segments.last().map(|s| s.next_offset).unwrap_or(start);
+            g.producer_state.log_start_offset = start;
             g.producer_state.prune_below(start);
             g.producer_state.persist_at(&dir, leo)?;
         }
@@ -1701,6 +1664,7 @@ impl PartitionLog {
         let dir = g.dir.clone();
         g.producer_state.persist_at(&dir, next_offset)?;
         let new_seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now)?;
+        sync_dir(&g.dir)?;
         g.segments.push(new_seg);
         Ok(())
     }
@@ -1769,6 +1733,7 @@ impl PartitionLog {
             let dir = g.dir.clone();
             g.producer_state.persist_at(&dir, next_offset)?;
             let seg = Segment::open(&g.dir, next_offset, g.config.index_interval_bytes, now_ms)?;
+            sync_dir(&g.dir)?;
             g.segments.push(seg);
         }
         Ok(())
@@ -1797,6 +1762,187 @@ impl PartitionLog {
         }
         Ok(false)
     }
+}
+
+/// Validate idempotent producer sequence/epoch rules across one or more batches in a single
+/// Produce payload before mutating the commit log.
+///
+/// Tracks intra-request `(producer_id, producer_epoch, last_sequence)` continuations so multi-batch
+/// payloads from the same producer accept valid consecutive sequences and reject intra-request
+/// duplicates or gaps atomically.
+fn validate_batch_sequence<'a>(
+    producer_state: &ProducerStateStore,
+    log_start_offset: i64,
+    mut metas: impl ExactSizeIterator<Item = &'a BatchMeta>,
+) -> Result<Option<AppendResult>> {
+    if metas.len() == 1
+        && let Some(meta) = metas.next()
+    {
+        return match producer_state.validate_append(
+            meta.producer_id,
+            meta.producer_epoch,
+            meta.base_sequence,
+            meta.last_sequence(),
+        ) {
+            Ok(()) => Ok(None),
+            Err(StorageError::DuplicateSequenceNumber {
+                base_offset,
+                last_offset,
+                timestamp,
+            }) => Ok(Some(AppendResult {
+                base_offset,
+                last_offset,
+                log_append_time: timestamp,
+                log_start_offset,
+                record_count: (last_offset - base_offset + 1) as i32,
+                duplicate: true,
+            })),
+            Err(e) => Err(e),
+        };
+    }
+
+    let mut fresh_in_flight: Vec<(i64, i16, i32)> = Vec::new();
+    let mut dup_in_flight: Vec<(i64, i16, i32)> = Vec::new();
+    // (base_offset, last_offset, timestamp, record_count, first_dup_seq)
+    let mut dup_span: Option<(i64, i64, i64, i32, i32)> = None;
+    let mut all_duplicates = true;
+
+    for meta in metas {
+        if meta.producer_id == NO_PRODUCER_ID || meta.base_sequence == NO_SEQUENCE {
+            if let Some((_, _, _, _, dup_seq)) = dup_span {
+                let expected = dup_in_flight
+                    .last()
+                    .map(|&(_, _, seq)| ProducerStateStore::next_sequence(seq))
+                    .unwrap_or(dup_seq);
+                return Err(StorageError::OutOfOrderSequenceNumber {
+                    expected,
+                    actual: meta.base_sequence,
+                });
+            }
+            all_duplicates = false;
+            continue;
+        }
+        if let Some((_, prev_epoch, prev_last_seq)) = fresh_in_flight
+            .iter_mut()
+            .find(|(pid, _, _)| *pid == meta.producer_id)
+        {
+            all_duplicates = false;
+            validate_in_flight_continuation(prev_epoch, prev_last_seq, meta)?;
+            continue;
+        }
+
+        match producer_state.validate_append(
+            meta.producer_id,
+            meta.producer_epoch,
+            meta.base_sequence,
+            meta.last_sequence(),
+        ) {
+            Ok(()) => {
+                if let Some((_, _, _, _, dup_seq)) = dup_span {
+                    return Err(StorageError::OutOfOrderSequenceNumber {
+                        expected: meta.base_sequence,
+                        actual: dup_seq,
+                    });
+                }
+                all_duplicates = false;
+                fresh_in_flight.push((meta.producer_id, meta.producer_epoch, meta.last_sequence()));
+            }
+            Err(StorageError::DuplicateSequenceNumber {
+                base_offset,
+                last_offset,
+                timestamp,
+            }) => {
+                if !all_duplicates {
+                    let expected = producer_state
+                        .producers
+                        .get(&meta.producer_id)
+                        .and_then(|entry| entry.recent_batches.back())
+                        .map(|last| ProducerStateStore::next_sequence(last.last_sequence))
+                        .unwrap_or(0);
+                    return Err(StorageError::OutOfOrderSequenceNumber {
+                        expected,
+                        actual: meta.base_sequence,
+                    });
+                }
+                if let Some((_, prev_epoch, prev_last_seq)) = dup_in_flight
+                    .iter_mut()
+                    .find(|(pid, _, _)| *pid == meta.producer_id)
+                {
+                    validate_in_flight_continuation(prev_epoch, prev_last_seq, meta)?;
+                } else {
+                    dup_in_flight.push((
+                        meta.producer_id,
+                        meta.producer_epoch,
+                        meta.last_sequence(),
+                    ));
+                }
+                let batch_records = (last_offset - base_offset + 1) as i32;
+                dup_span = Some(match dup_span {
+                    None => (
+                        base_offset,
+                        last_offset,
+                        timestamp,
+                        batch_records,
+                        meta.base_sequence,
+                    ),
+                    Some((first_base, prev_last, _, total_records, first_seq)) => (
+                        first_base.min(base_offset),
+                        prev_last.max(last_offset),
+                        timestamp,
+                        total_records.saturating_add(batch_records),
+                        first_seq,
+                    ),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if all_duplicates && let Some((base_offset, last_offset, timestamp, record_count, _)) = dup_span
+    {
+        return Ok(Some(AppendResult {
+            base_offset,
+            last_offset,
+            log_append_time: timestamp,
+            log_start_offset,
+            record_count,
+            duplicate: true,
+        }));
+    }
+    Ok(None)
+}
+
+fn validate_in_flight_continuation(
+    prev_epoch: &mut i16,
+    prev_last_seq: &mut i32,
+    meta: &BatchMeta,
+) -> Result<()> {
+    if meta.producer_epoch < *prev_epoch {
+        return Err(StorageError::InvalidProducerEpoch {
+            current: *prev_epoch,
+            received: meta.producer_epoch,
+        });
+    }
+    if meta.producer_epoch > *prev_epoch {
+        if meta.base_sequence != 0 {
+            return Err(StorageError::OutOfOrderSequenceNumber {
+                expected: 0,
+                actual: meta.base_sequence,
+            });
+        }
+        *prev_epoch = meta.producer_epoch;
+        *prev_last_seq = meta.last_sequence();
+        return Ok(());
+    }
+    let expected = ProducerStateStore::next_sequence(*prev_last_seq);
+    if meta.base_sequence != expected {
+        return Err(StorageError::OutOfOrderSequenceNumber {
+            expected,
+            actual: meta.base_sequence,
+        });
+    }
+    *prev_last_seq = meta.last_sequence();
+    Ok(())
 }
 
 /// Returns whether `next` is an in-order pipelined idempotent continuation of `prev`

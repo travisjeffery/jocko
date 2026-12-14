@@ -1,8 +1,10 @@
 use crate::error::{Result, StorageError};
+use crate::segment::sync_dir;
 use kafka_protocol::records::{NO_PRODUCER_ID, NO_SEQUENCE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 
 /// Maximum sliding window of recent batches per producer for idempotent deduplication
@@ -80,6 +82,9 @@ pub struct ProducerStateStore {
     /// `None` indicates either no snapshot file or a legacy snapshot written before offset tracking.
     #[serde(default)]
     pub snapshot_offset: Option<i64>,
+    /// Durable logical start offset of the partition (advanced by `DeleteRecords` and retention).
+    #[serde(default)]
+    pub log_start_offset: i64,
     #[serde(skip)]
     active_txn_count: usize,
 }
@@ -112,6 +117,36 @@ impl ProducerStateStore {
         Ok(Self::load_with_presence(dir)?.0)
     }
 
+    /// Highest exclusive log offset proved to be reflected in a legacy snapshot written
+    /// before `snapshot_offset` existed.
+    pub fn max_recorded_offset(&self) -> Option<i64> {
+        let mut best: Option<i64> = None;
+        let mut consider = |off: i64| {
+            best = Some(best.map_or(off, |cur| cur.max(off)));
+        };
+        for p in self.producers.values() {
+            if let Some(last) = p.recent_batches.back()
+                && let Some(next) = last.last_offset.checked_add(1)
+            {
+                consider(next);
+            }
+            if let Some(start) = p.current_txn_start_offset
+                && let Some(next) = start.checked_add(1)
+            {
+                consider(next);
+            }
+        }
+        for aborted in &self.aborted_transactions {
+            if let Some(next) = aborted.last_offset.checked_add(1) {
+                consider(next);
+            }
+        }
+        for epoch in &self.leader_epochs {
+            consider(epoch.start_offset);
+        }
+        best
+    }
+
     pub fn persist_at(&mut self, dir: &Path, snapshot_offset: i64) -> Result<()> {
         self.snapshot_offset = Some(snapshot_offset);
         self.persist(dir)
@@ -122,8 +157,13 @@ impl ProducerStateStore {
         let dst = dir.join("producer-state.json");
         let bytes = serde_json::to_vec(self)
             .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
-        fs::write(&tmp, bytes)?;
+        {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_data()?;
+        }
         fs::rename(&tmp, &dst)?;
+        sync_dir(dir)?;
         Ok(())
     }
 
